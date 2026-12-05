@@ -1,0 +1,14 @@
+# 依赖与构建产物
+node_modules/
+minigame/dist/
+minigame/node_modules/
+
+# 软链接：src/node_modules → minigame/node_modules
+# （让仓库根的 src/ 能解析到 minigame/ 下的依赖，同时保持仓库根无 package.json）
+
+# 系统文件
+.DS_Store
+
+# 日志与临时文件
+*.log
+*.tsbuildinfo
