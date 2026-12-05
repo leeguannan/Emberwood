@@ -5,11 +5,17 @@
   "description": "燃薪 Emberwood —— 微信小游戏：木桩平面切割、柴根判定与金字塔码垛的核心几何模块",
   "type": "module",
   "scripts": {
-    "test": "node --test \"src/game/**/*.test.ts\"",
-    "typecheck": "tsc --noEmit"
+    "test": "node --test \"src/**/*.test.ts\"",
+    "typecheck": "tsc --noEmit",
+    "typecheck:scene": "tsc --noEmit -p src/scene/tsconfig.json",
+    "typecheck:all": "tsc --noEmit && tsc --noEmit -p src/scene/tsconfig.json"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
+    "@types/three": "^0.187.0",
     "typescript": "^5.9.2"
+  },
+  "dependencies": {
+    "three": "^0.187.0"
   }
 }

@@ -1,0 +1,402 @@
+/**
+ * Emberwood（燃薪）· 劈柴专注视角场景配置
+ *
+ * 全局约定：长度单位一律为米（m），与 `src/game/meshSlicer.ts` 完全一致；
+ * 角度默认弧度，名字带 `Deg` 后缀的才是角度。
+ *
+ * 本文件是 `src/scene/**` 渲染层的唯一数值来源：场景搭建、材质管线、劈砍交互、
+ * 码垛动画四个模块共享这里的常量，任何调参只改本文件。
+ */
+
+/* -------------------------------------------------------------------------- */
+/* 木桩                                                                        */
+/* -------------------------------------------------------------------------- */
+
+export const STUMP = {
+  /** 桩身半径（m）。宽而矮的劈柴墩：顶面要同时放下圆木与两片预劈半片。 */
+  radius: 0.66,
+  /** 桩身高（m），桩顶即 y = height。 */
+  height: 0.5,
+  /** 桩顶切面半径（m），略小于桩身，形成砍削后的收口。 */
+  topRadius: 0.62,
+  /** 桩顶边缘倒角（m）。 */
+  topBevel: 0.03,
+  /** 桩身周向分段数（越密根瘤越细腻）。 */
+  radialSegments: 72,
+  /** 桩身纵向分段数。 */
+  heightSegments: 24,
+  /** 根瘤（burl）数量。 */
+  burlCount: 9,
+  /** 单个根瘤最大凸起半径（m）。 */
+  burlRadius: 0.13,
+  /** 根瘤沿桩身的高度分布区间（归一化 0..1）。 */
+  burlBand: { min: 0.08, max: 0.62 },
+  /** 根瘤在桩身上的角度抖动（弧度）。 */
+  burlAngularJitter: 0.55,
+  /** 树皮径向起伏幅度（m）。 */
+  barkRelief: 0.018,
+  /** 桩底埋入地面的深度（m），避免出现悬空缝隙。 */
+  sinkDepth: 0.06,
+} as const;
+
+/* -------------------------------------------------------------------------- */
+/* 待劈圆木                                                                    */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 待劈圆木与预劈木片。
+ *
+ * 闭环标定（与 `src/game/meshSlicer.ts` 的阈值严格对齐，已用真实几何体复测）：
+ * - 圆木半径 R = 0.26 → 劈半得到 0.52 × 0.26 的半圆片；
+ * - 半圆片水平最大跨度 0.52 > PILE_MAX_HORIZONTAL_SPAN(0.47) → `isSlab`，
+ *   `readyForPile = false` → **半片留在桩上**（多木留桩）；
+ * - 半圆片厚度 0.26 < CHOPPING.minCutThickness(0.29) 且宽厚比 2.0 > 1.32
+ *   → `isPieceTooThinAlongNormal` 返回 true → 触发 ±90° 球面旋转后一刀劈成根；
+ * - 根为 0.26 × 0.26 → minSpan 0.26 ≤ PILE_MAX_MIN_HORIZONTAL_SPAN(0.31)、
+ *   maxSpan 0.368 ≤ PILE_MAX_HORIZONTAL_SPAN(0.47) → `readyForPile = true` → 落草入垛。
+ */
+export const LOG = {
+  /** 圆木半径（m）。 */
+  radius: 0.26,
+  /** 圆木高度（m）。 */
+  height: 0.5,
+  /** 圆木底面离开桩顶的间隙（m），避免与桩顶共面闪烁。 */
+  lift: 0.002,
+  /** 圆木周向分段数。 */
+  radialSegments: 56,
+  /** 圆木纵向分段数。 */
+  heightSegments: 12,
+  /** 树皮径向起伏幅度（m）。 */
+  barkRelief: 0.009,
+  /** 端面年轮环数。 */
+  endGrainRings: 11,
+  /** 随机种子。 */
+  seed: 424242,
+  /** 预劈半片的数量（摆在圆木左右）。 */
+  preSplitHalves: 2,
+  /** 圆木在桩顶的横向偏移（m）：略靠镜头一侧，让出后方位置给两片预劈半片。 */
+  logOffsetX: 0,
+  /** 圆木在桩顶的纵向偏移（m）。 */
+  logOffsetZ: 0.2,
+  /** 预劈半片的横向偏移（m）。 */
+  halfOffsetX: 0.28,
+  /** 预劈半片的纵向偏移（m）。 */
+  halfOffsetZ: -0.12,
+  /** 预劈半片绕竖直轴的转角（弧度）：0 = 切面正对镜头，露出丝状心材。 */
+  halfTilt: 0,
+} as const;
+
+/* -------------------------------------------------------------------------- */
+/* 地面与林间空地                                                              */
+/* -------------------------------------------------------------------------- */
+
+export const GROUND = {
+  /** 林间空地半径（m），圆形空地之外的森林环带由树木围合。 */
+  clearingRadius: 13.5,
+  /** 森林环带外半径（m）。 */
+  forestOuterRadius: 26,
+  /** 环形分段数。 */
+  radialSegments: 96,
+  /** 地面径向分段数。 */
+  rings: 48,
+  /** 地面起伏幅度（m），做出林地土坡质感。 */
+  relief: 0.085,
+  /** 地面 y 基准。 */
+  y: 0,
+} as const;
+
+/** 树冠斑驳光影（Canopy Light Cookie）。 */
+export const CANOPY = {
+  /** cookie 贴图边长（px）。 */
+  textureSize: 1024,
+  /** 主光斑数量。 */
+  blobs: 26,
+  /** 光斑半径占比（0..1，相对贴图边长）。 */
+  blobRadius: 0.17,
+  /** 斑驳边缘柔度（0..1）。 */
+  blobSoftness: 0.62,
+  /** 光斑随机种子，保证每次加载一致。 */
+  seed: 20261205,
+} as const;
+
+/* -------------------------------------------------------------------------- */
+/* 木屑池与地面散落柴根                                                        */
+/* -------------------------------------------------------------------------- */
+
+export const SAWDUST = {
+  /** 木屑池相对木桩中心的方位（弧度）。 */
+  azimuth: 2.35,
+  /** 木屑池中心距木桩（m）。 */
+  distance: 1.45,
+  /** 木屑池外半径（m）。 */
+  radius: 0.62,
+  /** 木屑层厚度（m）。 */
+  thickness: 0.028,
+  /** 木屑颗粒数（视觉碎屑点）。 */
+  grainCount: 220,
+  /** 随机种子。 */
+  seed: 7781,
+} as const;
+
+export const GROUND_ROOTS = {
+  /** 地面散落柴根数量（纯装饰，不可交互）。 */
+  count: 14,
+  /** 散布环内半径（m）。 */
+  innerRadius: 1.15,
+  /** 散布环外半径（m）。 */
+  outerRadius: 2.35,
+  /** 柴根长度范围（m）。 */
+  lengthRange: { min: 0.34, max: 0.62 },
+  /** 柴根直径范围（m）。 */
+  diameterRange: { min: 0.1, max: 0.19 },
+  /** 随机种子。 */
+  seed: 33127,
+} as const;
+
+/* -------------------------------------------------------------------------- */
+/* 劈砍交互                                                                    */
+/* -------------------------------------------------------------------------- */
+
+export const CHOPPING = {
+  /**
+   * 「薄片」判定阈值，沿用 meshSlicer 的语义：
+   * 厚度 < minCutThickness 且水平最大弦长 > aspectRatio × 厚度 时需要转镜头。
+   */
+  minCutThickness: 0.29,
+  /** 宽厚比阈值。 */
+  aspectRatio: 1.32,
+  /** 劈砍时刀面必须真正穿过实体的最小穿透深度（m）。 */
+  minPenetration: 0.02,
+  /** 落斧动画时长（s）。 */
+  chopDuration: 0.46,
+  /** 落斧后到新几何体生效的延迟（s）。 */
+  chopResolveDelay: 0.17,
+  /** 目标件高亮呼吸频率（Hz）。 */
+  highlightPulseHz: 1.15,
+  /** 引导线长度（m）。 */
+  guideLength: 0.62,
+  /** 引导线颜色：可下刀。 */
+  guideReadyColor: 0xffc46b,
+  /** 引导线颜色：薄片需要转镜头。 */
+  guideRotateColor: 0x7fd4ff,
+  /** 引导线颜色：无效目标。 */
+  guideIdleColor: 0x6d7a86,
+} as const;
+
+/** 多木留桩的 XZ 排斥参数。 */
+export const SEPARATION = {
+  /** 迭代次数。 */
+  iterations: 6,
+  /** 两块木片之间的最小 XZ 间隙（m）。 */
+  margin: 0.018,
+  /** 木片中心到木桩中心的最小水平距离（m），保证不悬空。 */
+  stumpKeepOut: 0.055,
+  /** 单次迭代的位移收敛系数（0..1），越小越软。 */
+  relaxation: 0.55,
+  /** 排斥后的额外外扩（m），让木片之间留出可见缝隙。 */
+  spread: 0.012,
+} as const;
+
+/** 镜头绕木桩的球面旋转。 */
+export const CAMERA_ROTATION = {
+  /** 旋转角度（弧度），固定 ±90°。 */
+  delta: Math.PI / 2,
+  /** 旋转时长（s）。 */
+  duration: 0.62,
+  /** 旋转缓动：cubic in-out。 */
+  easing: 'easeInOutCubic' as const,
+  /** 手动拖拽 OrbitControls 打断后保留的最小等待时间（s），避免连点抖动。 */
+  interruptCooldown: 0.12,
+  /** 绕桩旋转中心的高度（m），默认取桩顶。 */
+  pivotHeightOffset: 0,
+} as const;
+
+/* -------------------------------------------------------------------------- */
+/* 相机                                                                        */
+/* -------------------------------------------------------------------------- */
+
+export const CAMERA = {
+  /** 视场角（度）。 */
+  fov: 48,
+  /** 近裁剪面（m）。 */
+  near: 0.05,
+  /** 远裁剪面（m）。 */
+  far: 220,
+  /** 初始位置（m）。 */
+  position: { x: 1.95, y: 1.78, z: 3.42 },
+  /** 初始注视点（m）：木桩与右侧柴垛之间。 */
+  target: { x: 1.95, y: 0.78, z: -0.35 },
+  /** 极角下限（弧度），防止钻到地面以下。 */
+  minPolarAngle: 0.42,
+  /** 极角上限（弧度）。 */
+  maxPolarAngle: 1.44,
+  /** 缩放下限（m）。 */
+  minDistance: 1.15,
+  /** 缩放上限（m）。 */
+  maxDistance: 5.4,
+  /** 阻尼系数。 */
+  dampingFactor: 0.075,
+  /** 水平旋转速度。 */
+  rotateSpeed: 0.62,
+  /** 缩放速度。 */
+  zoomSpeed: 0.8,
+  /** 自动旋转速度（弧度/分钟），0 表示关闭。 */
+  autoRotateSpeed: 0,
+} as const;
+
+/* -------------------------------------------------------------------------- */
+/* 材质与贴图管线                                                              */
+/* -------------------------------------------------------------------------- */
+
+/** 三套 PBR 材质的贴图规格（Blender 高模烘焙输出）。 */
+export const TEXTURE_SETS = {
+  /** 树皮。 */
+  bark: {
+    /** Albedo / Normal / AO 分辨率。 */
+    size: 1024,
+    /** Roughness 分辨率。 */
+    roughnessSize: 512,
+    /** 贴图重复次数（UV 平铺）。 */
+    repeat: { u: 3, v: 1.6 },
+  },
+  /** 年轮端面。 */
+  endGrain: {
+    size: 1024,
+    roughnessSize: 512,
+    repeat: { u: 1, v: 1 },
+  },
+  /** 丝状心材内剖面。 */
+  heartwood: {
+    size: 1024,
+    roughnessSize: 512,
+    repeat: { u: 1.4, v: 1 },
+  },
+  /** 地面。 */
+  ground: {
+    size: 1024,
+    roughnessSize: 512,
+    repeat: { u: 14, v: 14 },
+  },
+} as const;
+
+export const MATERIALS = {
+  /** KTX2 贴图根目录（相对运行时资源根）。 */
+  ktx2BaseUrl: 'assets/ktx2',
+  /** 各向异性采样上限，缺省取渲染器能力上限。 */
+  anisotropy: 8,
+  /** 树皮粗糙度基准值。 */
+  barkRoughness: 0.94,
+  /** 年轮粗糙度基准值。 */
+  endGrainRoughness: 0.82,
+  /** 心材粗糙度基准值（新鲜劈面更亮更滑）。 */
+  heartwoodRoughness: 0.66,
+  /** 环境贴图强度。 */
+  envMapIntensity: 0.72,
+  /** 树皮法线强度。 */
+  barkNormalScale: 1.15,
+  /** 年轮法线强度。 */
+  endGrainNormalScale: 0.85,
+  /** 心材法线强度。 */
+  heartwoodNormalScale: 0.6,
+} as const;
+
+/* -------------------------------------------------------------------------- */
+/* 灯光                                                                        */
+/* -------------------------------------------------------------------------- */
+
+export const LIGHTING = {
+  /** 太阳光方向（从场景指向光源）。 */
+  sunDirection: { x: -3.2, y: 5.4, z: 2.6 },
+  /** 太阳光强度。 */
+  sunIntensity: 3.1,
+  /** 太阳光颜色。 */
+  sunColor: 0xffe6bd,
+  /** 阴影贴图边长（px）。 */
+  shadowMapSize: 2048,
+  /** 阴影相机正交范围（m）。 */
+  shadowCamera: { left: -4.2, right: 4.2, top: 4.2, bottom: -4.2, near: 0.5, far: 22 },
+  /** 阴影偏移。 */
+  shadowBias: -0.0006,
+  /** 阴影法线偏移。 */
+  shadowNormalBias: 0.022,
+  /** 树冠斑驳光（SpotLight）位置。 */
+  canopyPosition: { x: 1.6, y: 5.6, z: 1.2 },
+  /** 树冠斑驳光照射目标。 */
+  canopyTarget: { x: 0, y: 0.35, z: 0 },
+  /** 树冠斑驳光角度（弧度）。 */
+  canopyAngle: 0.72,
+  /** 树冠斑驳光半影（0..1）。 */
+  canopyPenumbra: 0.42,
+  /** 树冠斑驳光强度。 */
+  canopyIntensity: 26,
+  /** 树冠斑驳光距离衰减（m）。 */
+  canopyDistance: 18,
+  /** 树冠斑驳光衰减指数。 */
+  canopyDecay: 1.6,
+  /** 树冠斑驳光颜色。 */
+  canopyColor: 0xffe3b0,
+  /** 半球光天顶色。 */
+  hemiSkyColor: 0xbcd4e6,
+  /** 半球光地面色。 */
+  hemiGroundColor: 0x5b4a35,
+  /** 半球光强度。 */
+  hemiIntensity: 0.85,
+  /** 补光强度。 */
+  fillIntensity: 0.34,
+} as const;
+
+/* -------------------------------------------------------------------------- */
+/* 柴垛                                                                        */
+/* -------------------------------------------------------------------------- */
+
+export const PILE = {
+  /** 金字塔底层根数（5→4→3→2→1）。 */
+  baseWidth: 5,
+  /** 柴径（m），金字塔层间距按 √3/2 × 柴径递增；与四分片 0.26 × 0.26 一致。 */
+  logDiameter: 0.26,
+  /** 单垛槽位数（5×6/2 = 15）。 */
+  slotsPerPile: 15,
+  /** 柴垛锚点（世界坐标），位于画面右侧。 */
+  anchor: { x: 2.35, y: 0, z: -0.55 },
+  /** 相邻柴垛沿 +X 的间距（m）。 */
+  pileSpacing: 1.5,
+  /** 预置完整金字塔的垛数（垛 0 = 预置，玩家新劈的柴入垛 1）。 */
+  prebuiltPiles: 1,
+  /** 分批飞入时每批数量。 */
+  batchSize: 5,
+  /** 批内单件起飞间隔（s）。 */
+  batchStagger: 0.085,
+  /** 批与批之间间隔（s）。 */
+  batchInterval: 0.16,
+  /** 单件飞行动画时长（s）。 */
+  flightDuration: 0.72,
+  /** 飞行动画缓动。 */
+  easing: 'easeInOutCubic' as const,
+  /** 统一缩放夹紧区间。 */
+  scaleClamp: { min: 0.62, max: 1.12 },
+} as const;
+
+/* -------------------------------------------------------------------------- */
+/* 场景纯净红线                                                                */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 场景纯净红线：ChoppingScene 内严禁出现的对象名关键字。
+ *
+ * 劈柴专注视角只做「林间空地 + 木桩 + 柴垛」，绝不允许出现篝火/火堆/火焰。
+ * `src/scene/purity.test.ts` 会扫描整棵场景图断言这一点。
+ */
+export const FORBIDDEN_SCENE_KEYWORDS = [
+  'campfire',
+  'bonfire',
+  'firepit',
+  'fire_pit',
+  'flame',
+  'flames',
+  'ember',
+  'blaze',
+  'fire',
+  '篝火',
+  '火堆',
+  '火焰',
+] as const;

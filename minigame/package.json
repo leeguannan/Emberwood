@@ -1,0 +1,13 @@
+{
+  "name": "emberwood-minigame",
+  "version": "0.1.0",
+  "private": true,
+  "description": "燃薪 Emberwood 微信小游戏运行时分包（Three.js 渲染层依赖）",
+  "type": "module",
+  "dependencies": {
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "@types/three": "0.187.0"
+  }
+}
