@@ -400,6 +400,35 @@ test('切面完全在网格外侧：无封盖、piece 为空、不可入垛', ()
   nearVec(result.cutLoopCentroid, { x: 0, y: 0, z: 5 });
 });
 
+test('刀面贴着端面掠过：不切割、不生成封盖、整块原样留在木桩', () => {
+  const mesh = makeBoxMesh({ x: 0.3, y: 0.4, z: 0.3 });
+  const inputAreas = areaByMaterial(mesh);
+
+  // 切面恰好与 +Z 端面共面：没有任何三角形真正跨过切面。
+  const result = sliceLogMeshByPlane(mesh, Z_AXIS, { x: 0, y: 0, z: 0.15 }, 0.6);
+
+  assert.equal(result.piece.positions.length, 0);
+  assert.equal(result.cutLoops.length, 0);
+  assert.equal(result.readyForPile, false);
+  assert.equal(result.metrics.isSlab, false);
+  assert.equal(result.case2PreservedTriangles, 2);
+
+  approx(result.metrics.totalVolume, 0.036, 1e-9, '总体积');
+  approx(result.metrics.remainderVolume, 0.036, 1e-9, 'remainder 体积');
+  approx(result.metrics.pieceVolume, 0, 1e-9, 'piece 体积');
+
+  // 材质面积与输入一致：贴合面上没有叠加封盖，避免 z-fighting。
+  const outputAreas = areaByMaterial(result.remainder);
+  approx(outputAreas[MATERIAL_GROUP.BARK], inputAreas[MATERIAL_GROUP.BARK], 1e-9, '树皮面积');
+  approx(
+    outputAreas[MATERIAL_GROUP.END_GRAIN],
+    inputAreas[MATERIAL_GROUP.END_GRAIN],
+    1e-9,
+    '端面面积',
+  );
+  assert.equal(outputAreas[MATERIAL_GROUP.HEARTWOOD], 0);
+});
+
 /* -------------------------------------------------------------------------- */
 /* 2. 「片」与「根」：readyForPile 三重判定                                     */
 /* -------------------------------------------------------------------------- */
@@ -502,6 +531,71 @@ test('与切面共面的已有内剖面三角形按 Case 2 原样保留并计数
 
   const result = sliceLogMeshByPlane(mesh, Z_AXIS, ZERO, 0.6);
   assert.equal(result.case2PreservedTriangles, 1);
+});
+
+test('共面内剖面按面法线方向归属：朝 +n 的面留在 -n 侧实体上', () => {
+  const triangles = makeBoxTriangles({ x: 0.3, y: 0.4, z: 0.3 });
+  // 切面内的已有内剖面三角形，面法线朝 +Z（即实体位于 -Z 侧）。
+  triangles.push({
+    material: MATERIAL_GROUP.HEARTWOOD,
+    vertices: [
+      { p: { x: -0.1, y: -0.1, z: 0 }, n: { x: 0, y: 0, z: 1 }, uv: { x: 0, y: 0 } },
+      { p: { x: 0.1, y: -0.1, z: 0 }, n: { x: 0, y: 0, z: 1 }, uv: { x: 1, y: 0 } },
+      { p: { x: 0.0, y: 0.15, z: 0 }, n: { x: 0, y: 0, z: 1 }, uv: { x: 0.5, y: 1 } },
+    ],
+  });
+  const mesh = buildMesh(triangles);
+
+  const result = sliceLogMeshByPlane(mesh, Z_AXIS, ZERO, 0.6);
+  const preservedArea = 0.025;
+  const capArea = 0.12;
+
+  // piece = +Z 一侧（front），只剩本刀封盖；-Z 一侧（back）保留旧内剖面 + 新封盖。
+  approx(onPlaneArea(result.piece, Z_AXIS, ZERO, MATERIAL_GROUP.HEARTWOOD), capArea, 1e-9, 'front 封盖面积');
+  approx(
+    onPlaneArea(result.remainder, Z_AXIS, ZERO, MATERIAL_GROUP.HEARTWOOD),
+    capArea + preservedArea,
+    1e-9,
+    'back 封盖 + 保留内剖面面积',
+  );
+});
+
+test('一刀切两个分离木桩：两个闭环各自封盖、体积守恒', () => {
+  const left = makeBoxTriangles({ x: 0.4, y: 0.3, z: 0.3 }).map((triangle) => ({
+    material: triangle.material,
+    vertices: triangle.vertices.map((vertex) => ({
+      ...vertex,
+      p: { x: vertex.p.x - 0.4, y: vertex.p.y, z: vertex.p.z },
+    })),
+  }));
+  const right = makeBoxTriangles({ x: 0.4, y: 0.3, z: 0.3 }).map((triangle) => ({
+    material: triangle.material,
+    vertices: triangle.vertices.map((vertex) => ({
+      ...vertex,
+      p: { x: vertex.p.x + 0.4, y: vertex.p.y, z: vertex.p.z },
+    })),
+  }));
+
+  const result = sliceLogMeshByPlane(buildMesh([...left, ...right]), Z_AXIS, ZERO, 0.6);
+
+  assert.equal(result.cutLoops.length, 2);
+  approx(result.metrics.totalVolume, 0.072, 1e-9, '总体积');
+  approx(result.metrics.pieceVolume, 0.036, 1e-9, 'piece 体积');
+  // 两个分离半块合在一起的凸包直径远超 0.47m，不可入垛。
+  assert.ok(result.metrics.maxHorizontalSpan > PILE_MAX_HORIZONTAL_SPAN);
+  assert.equal(result.readyForPile, false);
+});
+
+test('切片返回两侧体积质心，供码垛摆放与镜头追踪', () => {
+  const mesh = makeBoxMesh({ x: 0.3, y: 0.4, z: 0.3 });
+  const result = sliceLogMeshByPlane(mesh, Z_AXIS, ZERO, 0.6);
+
+  nearVec(result.pieceCentroid, { x: 0, y: 0, z: 0.075 });
+  nearVec(result.remainderCentroid, { x: 0, y: 0, z: -0.075 });
+
+  const far = sliceLogMeshByPlane(mesh, Z_AXIS, { x: 0, y: 0, z: 5 }, 0.6);
+  nearVec(far.pieceCentroid, { x: 0, y: 0, z: 5 });
+  nearVec(far.remainderCentroid, { x: 0, y: 0, z: 0 });
 });
 
 /* -------------------------------------------------------------------------- */
@@ -612,24 +706,71 @@ test('zLocal 恒为 0（单排码放）', () => {
 
 test('码垛槽位支持自定义底层宽度', () => {
   assert.equal(computeStackPyramidSlot(5, 3)!.layer, 2);
-  assert.equal(computeStackPyramidSlot(6, 3), null);
+  const overflow = computeStackPyramidSlot(6, 3);
+  assert.ok(overflow);
+  assert.equal(overflow.pileIndex, 1);
+  assert.equal(overflow.slotInPile, 0);
+  assert.equal(overflow.layer, 0);
   assert.deepEqual(
     [0, 1, 2, 3, 4, 5].map((index) => computeStackPyramidSlot(index, 3)!),
     [
-      { index: 0, layer: 0, column: 0, xLocal: -1, yLocal: 0, zLocal: 0 },
-      { index: 1, layer: 0, column: 1, xLocal: 0, yLocal: 0, zLocal: 0 },
-      { index: 2, layer: 0, column: 2, xLocal: 1, yLocal: 0, zLocal: 0 },
-      { index: 3, layer: 1, column: 0, xLocal: -0.5, yLocal: STACK_LAYER_HEIGHT, zLocal: 0 },
-      { index: 4, layer: 1, column: 1, xLocal: 0.5, yLocal: STACK_LAYER_HEIGHT, zLocal: 0 },
-      { index: 5, layer: 2, column: 0, xLocal: 0, yLocal: 2 * STACK_LAYER_HEIGHT, zLocal: 0 },
+      { index: 0, pileIndex: 0, slotInPile: 0, layer: 0, column: 0, xLocal: -1, yLocal: 0, zLocal: 0 },
+      { index: 1, pileIndex: 0, slotInPile: 1, layer: 0, column: 1, xLocal: 0, yLocal: 0, zLocal: 0 },
+      { index: 2, pileIndex: 0, slotInPile: 2, layer: 0, column: 2, xLocal: 1, yLocal: 0, zLocal: 0 },
+      {
+        index: 3,
+        pileIndex: 0,
+        slotInPile: 3,
+        layer: 1,
+        column: 0,
+        xLocal: -0.5,
+        yLocal: STACK_LAYER_HEIGHT,
+        zLocal: 0,
+      },
+      {
+        index: 4,
+        pileIndex: 0,
+        slotInPile: 4,
+        layer: 1,
+        column: 1,
+        xLocal: 0.5,
+        yLocal: STACK_LAYER_HEIGHT,
+        zLocal: 0,
+      },
+      {
+        index: 5,
+        pileIndex: 0,
+        slotInPile: 5,
+        layer: 2,
+        column: 0,
+        xLocal: 0,
+        yLocal: 2 * STACK_LAYER_HEIGHT,
+        zLocal: 0,
+      },
     ],
   );
+});
+
+test('跨垛累计：第 16 个槽位自动进入第二垛，不会返回 null', () => {
+  const slot = computeStackPyramidSlot(15);
+  assert.ok(slot);
+  assert.equal(slot.index, 15);
+  assert.equal(slot.pileIndex, 1);
+  assert.equal(slot.slotInPile, 0);
+  assert.equal(slot.layer, 0);
+  assert.equal(slot.column, 0);
+  approx(slot.xLocal, -2);
+  approx(slot.yLocal, 0);
+
+  const deep = computeStackPyramidSlot(42);
+  assert.ok(deep);
+  assert.equal(deep.pileIndex, 2);
+  assert.equal(deep.slotInPile, 12);
 });
 
 test('非法槽位参数返回 null', () => {
   assert.equal(computeStackPyramidSlot(-1), null);
   assert.equal(computeStackPyramidSlot(1.5), null);
-  assert.equal(computeStackPyramidSlot(15), null);
   assert.equal(computeStackPyramidSlot(0, 0), null);
   assert.equal(computeStackPyramidSlot(0, Number.NaN), null);
 });

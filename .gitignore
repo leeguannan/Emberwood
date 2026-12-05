@@ -4,7 +4,10 @@ minigame/dist/
 minigame/node_modules/
 
 # 软链接：src/node_modules → minigame/node_modules
-# （让仓库根的 src/ 能解析到 minigame/ 下的依赖，同时保持仓库根无 package.json）
+# （让仓库根的 src/ 能解析到 minigame/ 下的依赖）
+#
+# 注意：仓库根的 package.json / tsconfig.json 只承载开发工具链（单测、类型检查），
+# 不参与微信小游戏的运行时分包。
 
 # 系统文件
 .DS_Store

@@ -403,6 +403,47 @@ function pointKey(p: Vec3): string {
 }
 
 /**
+ * 在非流形分叉点（顶点连接 4 条以上交线）挑选下一条边：
+ * 优先选与「进入方向」夹角最小、即最接近直线前进的候选，避免在分叉处拐错弯导致
+ * 自交环或把相邻环缝在一起。
+ */
+function chooseNextSegment(
+  candidates: readonly number[],
+  segments: readonly CutSegment[],
+  points: ReadonlyMap<string, Vec3>,
+  currentKey: string,
+  incoming: Vec3 | null,
+): number {
+  const fallback = candidates[0]!;
+  if (candidates.length === 1 || incoming === null) return fallback;
+
+  const currentPoint = points.get(currentKey);
+  if (!currentPoint) return fallback;
+
+  let bestIndex = fallback;
+  let bestScore = -Infinity;
+  for (const index of candidates) {
+    const segment = segments[index]!;
+    const fromKey = pointKey(segment.p);
+    const toKey = pointKey(segment.q);
+    const otherKey = fromKey === currentKey ? toKey : fromKey;
+    const otherPoint = points.get(otherKey);
+    if (!otherPoint) continue;
+
+    const direction = normalize(sub(otherPoint, currentPoint));
+    if (length(direction) < MERGE_EPS) continue;
+
+    const score = dot(direction, incoming);
+    if (score > bestScore) {
+      bestScore = score;
+      bestIndex = index;
+    }
+  }
+
+  return bestIndex;
+}
+
+/**
  * 把交线段连接成闭合环。
  * 网格为闭合流形时，切面与网格的交一定是一组闭环；开放链（非流形 / 输入破面）
  * 会被安全丢弃，不影响其余环。
@@ -438,17 +479,20 @@ function buildCutLoops(segments: readonly CutSegment[]): Vec3[][] {
     used[seed] = 1;
 
     const startKey = register(segments[seed].p);
-    let currentKey = pointKey(segments[seed].q);
-    const ring: Vec3[] = [points.get(startKey)!, points.get(currentKey)!];
+    const seedEndKey = pointKey(segments[seed].q);
+    let currentKey = seedEndKey;
+    const ring: Vec3[] = [points.get(startKey)!, points.get(seedEndKey)!];
     let guard = 0;
     let closed = currentKey === startKey;
+    // 进入当前顶点的方向，用于在非流形分叉处优先沿最直的边继续。
+    let incoming: Vec3 | null = normalize(sub(points.get(seedEndKey)!, points.get(startKey)!));
 
     while (!closed && guard <= segments.length) {
       guard += 1;
       const candidates = (adjacency.get(currentKey) ?? []).filter((index) => used[index] === 0);
       if (candidates.length === 0) break;
 
-      const nextIndex = candidates[0];
+      const nextIndex = chooseNextSegment(candidates, segments, points, currentKey, incoming);
       used[nextIndex] = 1;
       const segment = segments[nextIndex];
       const fromKey = pointKey(segment.p);
@@ -459,7 +503,10 @@ function buildCutLoops(segments: readonly CutSegment[]): Vec3[][] {
         closed = true;
         break;
       }
-      ring.push(points.get(nextKey)!);
+      const currentPoint = points.get(currentKey)!;
+      const nextPoint = points.get(nextKey)!;
+      ring.push(nextPoint);
+      incoming = normalize(sub(nextPoint, currentPoint));
       currentKey = nextKey;
     }
 
@@ -591,9 +638,120 @@ class MeshBuilder {
   }
 }
 
+/** 切面内的二维环点。 */
+interface LoopPoint2D {
+  readonly x: number;
+  readonly y: number;
+}
+
+function polygonSignedArea2D(points: readonly LoopPoint2D[]): number {
+  let area = 0;
+  for (let i = 0; i < points.length; i += 1) {
+    const a = points[i]!;
+    const b = points[(i + 1) % points.length]!;
+    area += a.x * b.y - b.x * a.y;
+  }
+  return area * 0.5;
+}
+
+/** 严格内部判断（点在边界上不算包含，避免耳切把共线点误吞）。 */
+function pointInTriangle2D(
+  p: LoopPoint2D,
+  a: LoopPoint2D,
+  b: LoopPoint2D,
+  c: LoopPoint2D,
+): boolean {
+  const d1 = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+  const d2 = (c.x - b.x) * (p.y - b.y) - (c.y - b.y) * (p.x - b.x);
+  const d3 = (a.x - c.x) * (p.y - c.y) - (a.y - c.y) * (p.x - c.x);
+  const hasNegative = d1 < -AREA_EPS || d2 < -AREA_EPS || d3 < -AREA_EPS;
+  const hasPositive = d1 > AREA_EPS || d2 > AREA_EPS || d3 > AREA_EPS;
+  return !(hasNegative && hasPositive);
+}
+
+/**
+ * 用耳切（Ear Clipping）三角化切面环，兼容凸环、凹环与弯月形残片。
+ *
+ * 返回的三角形索引对应传入点数组；统一按逆时针（相对 2D 基 u×v = planeNormal）
+ * 方向输出。遇到退化环、自交环或耳切卡死时返回 null，由调用方回退到质心扇形。
+ */
+function earClipPolygon2D(points: readonly LoopPoint2D[]): Array<[number, number, number]> | null {
+  const count = points.length;
+  if (count < 3) return null;
+
+  const signedArea = polygonSignedArea2D(points);
+  if (Math.abs(signedArea) < AREA_EPS) return null;
+
+  // 统一成逆时针。
+  const order: number[] = [];
+  for (let i = 0; i < count; i += 1) order.push(signedArea > 0 ? i : count - 1 - i);
+
+  const triangles: Array<[number, number, number]> = [];
+  let guard = count * count + 16;
+
+  while (order.length > 3 && guard > 0) {
+    guard -= 1;
+    let clipped = false;
+
+    for (let i = 0; i < order.length; i += 1) {
+      const i0 = order[(i + order.length - 1) % order.length]!;
+      const i1 = order[i]!;
+      const i2 = order[(i + 1) % order.length]!;
+      const a = points[i0]!;
+      const b = points[i1]!;
+      const c = points[i2]!;
+
+      const crossValue = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+      if (crossValue <= AREA_EPS) continue; // 凹角或共线，不是耳
+
+      let containsOther = false;
+      for (const index of order) {
+        if (index === i0 || index === i1 || index === i2) continue;
+        if (pointInTriangle2D(points[index]!, a, b, c)) {
+          containsOther = true;
+          break;
+        }
+      }
+      if (containsOther) continue;
+
+      triangles.push([i0, i1, i2]);
+      order.splice(i, 1);
+      clipped = true;
+      break;
+    }
+
+    if (!clipped) return null; // 卡死：回退扇形
+  }
+
+  if (order.length !== 3) return null;
+  triangles.push([order[0]!, order[1]!, order[2]!]);
+
+  return triangles.length === count - 2 ? triangles : null;
+}
+
+/** 按 outwardNormal 校正绕序后写入封盖三角形。 */
+function addOrientedCapTriangle(
+  builder: MeshBuilder,
+  p: Vec3,
+  q: Vec3,
+  r: Vec3,
+  makeVertex: (point: Vec3) => SplitVertex,
+  outwardNormal: Vec3,
+): void {
+  const faceNormal = cross(sub(q, p), sub(r, p));
+  if (dot(faceNormal, outwardNormal) < 0) {
+    builder.addTriangle(MATERIAL_GROUP.HEARTWOOD, makeVertex(p), makeVertex(r), makeVertex(q));
+  } else {
+    builder.addTriangle(MATERIAL_GROUP.HEARTWOOD, makeVertex(p), makeVertex(q), makeVertex(r));
+  }
+}
+
 /**
  * 用「交线质心 C + 扇形边」封盖切面，写入 Group 2。
  * UV 以 C 为 (0.5, 0.5)：u 轴水平、v 轴沿世界 Y（木材纤维方向）。
+ *
+ * 三角化优先走耳切，保证弯月形 / L 形 / 带树皮凹陷的非凸残片不会出现扇形翻转；
+ * 耳切无法完成时（退化或自交环）回退到质心扇形。
  */
 function addFanCap(
   builder: MeshBuilder,
@@ -615,22 +773,33 @@ function addFanCap(
     };
   };
 
+  const projected = loop.ring.map((p) => {
+    const d = sub(p, center);
+    return { x: dot(d, basis.u), y: dot(d, basis.v) } satisfies LoopPoint2D;
+  });
+
+  const clipped = earClipPolygon2D(projected);
+  if (clipped) {
+    for (const [i0, i1, i2] of clipped) {
+      addOrientedCapTriangle(builder, loop.ring[i0]!, loop.ring[i1]!, loop.ring[i2]!, makeVertex, outwardNormal);
+    }
+    return;
+  }
+
+  // 回退：质心扇形（环近似凸时足够用）。
   const centerVertex = makeVertex(center);
-
   for (let i = 0; i < loop.ring.length; i += 1) {
-    const p = loop.ring[i];
-    const q = loop.ring[(i + 1) % loop.ring.length];
-    let a = makeVertex(p);
-    let b = makeVertex(q);
+    const p = loop.ring[i]!;
+    const q = loop.ring[(i + 1) % loop.ring.length]!;
+    const a = makeVertex(p);
+    const b = makeVertex(q);
 
-    // 绕序校正：扇形面朝 outwardNormal 方向。
     const faceNormal = cross(sub(p, center), sub(q, center));
     if (dot(faceNormal, outwardNormal) < 0) {
-      const swap = a;
-      a = b;
-      b = swap;
+      builder.addTriangle(MATERIAL_GROUP.HEARTWOOD, centerVertex, b, a);
+    } else {
+      builder.addTriangle(MATERIAL_GROUP.HEARTWOOD, centerVertex, a, b);
     }
-    builder.addTriangle(MATERIAL_GROUP.HEARTWOOD, centerVertex, a, b);
   }
 }
 
@@ -656,6 +825,41 @@ function signedVolume(mesh: MeshData): number {
       6;
   }
   return volume;
+}
+
+/**
+ * 闭合网格的体积质心（世界坐标）。
+ * 用原点四面体分解：每个三角形贡献体积 v 与质心 (a+b+c)/4。
+ * 网格退化或体积近似为零时返回 fallback。
+ */
+function meshCentroid(mesh: MeshData, fallback: Vec3): Vec3 {
+  const p = mesh.positions;
+  let volume = 0;
+  let mx = 0;
+  let my = 0;
+  let mz = 0;
+
+  for (let i = 0; i + 8 < p.length; i += 9) {
+    const ax = p[i];
+    const ay = p[i + 1];
+    const az = p[i + 2];
+    const bx = p[i + 3];
+    const by = p[i + 4];
+    const bz = p[i + 5];
+    const cx = p[i + 6];
+    const cy = p[i + 7];
+    const cz = p[i + 8];
+
+    const tetraVolume =
+      (ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx)) / 6;
+    volume += tetraVolume;
+    mx += (tetraVolume * (ax + bx + cx)) / 4;
+    my += (tetraVolume * (ay + by + cy)) / 4;
+    mz += (tetraVolume * (az + bz + cz)) / 4;
+  }
+
+  if (Math.abs(volume) < AREA_EPS) return fallback;
+  return v3(mx / volume, my / volume, mz / volume);
 }
 
 interface HorizontalSpans {
@@ -804,9 +1008,65 @@ export interface SliceResult {
   readonly cutLoops: ReadonlyArray<ReadonlyArray<Vec3>>;
   /** 与切面共面、被原样保留的已有内剖面三角形数量（Case 2 preserved）。 */
   readonly case2PreservedTriangles: number;
+  /** 切下块（piece）的体积质心（世界坐标）；piece 为空时退化为 planePoint。 */
+  readonly pieceCentroid: Vec3;
+  /** 留在木桩一侧的体积质心（世界坐标），供码垛区摆放与镜头追踪使用。 */
+  readonly remainderCentroid: Vec3;
   readonly metrics: SliceMetrics;
   /** 「根」才为 true：体积占比受限、紧凑、可脱离木桩进入码垛区。 */
   readonly readyForPile: boolean;
+}
+
+/**
+ * 切面没有真正穿过实体时的结果：整块原样留在 remainder，piece 为空。
+ * 例如刀面贴着木桩端面掠过、或完全落在实体之外——这一刀不产生碎块，
+ * 也不应生成封盖（否则会与已有表面重叠闪烁）。
+ */
+function buildUncutResult(triangles: readonly TriangleData[], n: Vec3, point: Vec3): SliceResult {
+  const remainderBuilder = new MeshBuilder();
+  let case2PreservedTriangles = 0;
+
+  for (const triangle of triangles) {
+    remainderBuilder.addTriangle(triangle.material, triangle.a, triangle.b, triangle.c);
+    const da = signedDistance(triangle.a.p, n, point);
+    const db = signedDistance(triangle.b.p, n, point);
+    const dc = signedDistance(triangle.c.p, n, point);
+    if (
+      Math.abs(da) <= PLANE_EPS &&
+      Math.abs(db) <= PLANE_EPS &&
+      Math.abs(dc) <= PLANE_EPS
+    ) {
+      case2PreservedTriangles += 1;
+    }
+  }
+
+  const remainder = remainderBuilder.build();
+  const piece = new MeshBuilder().build();
+  const remaining = Math.abs(signedVolume(remainder));
+
+  return {
+    piece,
+    remainder,
+    pieceSide: 1,
+    planeNormal: n,
+    planePoint: point,
+    cutLoopCentroid: point,
+    cutLoops: [],
+    case2PreservedTriangles,
+    pieceCentroid: point,
+    remainderCentroid: meshCentroid(remainder, point),
+    metrics: {
+      pieceVolume: 0,
+      remainderVolume: remaining,
+      totalVolume: remaining,
+      volumeRatio: 0,
+      maxHorizontalSpan: 0,
+      minHorizontalSpan: 0,
+      thicknessAlongNormal: 0,
+      isSlab: false,
+    },
+    readyForPile: false,
+  };
 }
 
 /**
@@ -836,6 +1096,22 @@ export function sliceLogMeshByPlane(
   const point: Vec3 = v3(planePoint.x, planePoint.y, planePoint.z);
   const triangles = readMeshTriangles(meshData);
 
+  // 先判断切面是否真的穿过实体：若没有任何三角形跨过切面，说明这一刀只是贴着
+  // 外表面或完全落在实体之外，不应切下任何东西，也不应生成封盖。
+  // 这条短路同时避免了「共面三角形只归一侧」造成的单侧缺面。
+  const hasCrossing = triangles.some((triangle) => {
+    const da = signedDistance(triangle.a.p, n, point);
+    const db = signedDistance(triangle.b.p, n, point);
+    const dc = signedDistance(triangle.c.p, n, point);
+    const hasPositive = da > PLANE_EPS || db > PLANE_EPS || dc > PLANE_EPS;
+    const hasNegative = da < -PLANE_EPS || db < -PLANE_EPS || dc < -PLANE_EPS;
+    return hasPositive && hasNegative;
+  });
+
+  if (!hasCrossing) {
+    return buildUncutResult(triangles, n, point);
+  }
+
   const front = new MeshBuilder();
   const back = new MeshBuilder();
   const segments: CutSegment[] = [];
@@ -849,9 +1125,16 @@ export function sliceLogMeshByPlane(
     const allBack = distances[0] <= PLANE_EPS && distances[1] <= PLANE_EPS && distances[2] <= PLANE_EPS;
 
     // Case 2：三角形整体落在切面上——已有内剖面（Group 2）或退化共面片。
-    // 原样保留（材质不变），不参与本刀的切分与封盖，避免重复面。
+    // 顶点都在切面上时，非退化三角形的面法线必然平行于 n（±n），因此按朝向归属：
+    // 法线朝 -n 说明实体位于 +n 侧（front），朝 +n 说明实体位于 -n 侧（back）。
+    // 这样贴边切割时共面内剖面不会只塞进单侧、造成另一侧缺面。
     if (allFront && allBack) {
-      front.addTriangle(triangle.material, triangle.a, triangle.b, triangle.c);
+      const faceNormal = cross(sub(triangle.b.p, triangle.a.p), sub(triangle.c.p, triangle.a.p));
+      if (dot(faceNormal, n) < 0) {
+        front.addTriangle(triangle.material, triangle.a, triangle.b, triangle.c);
+      } else {
+        back.addTriangle(triangle.material, triangle.a, triangle.b, triangle.c);
+      }
       case2PreservedTriangles += 1;
       continue;
     }
@@ -918,6 +1201,8 @@ export function sliceLogMeshByPlane(
     cutLoopCentroid,
     cutLoops: loops,
     case2PreservedTriangles,
+    pieceCentroid: pieceVolume > AREA_EPS ? meshCentroid(piece, point) : point,
+    remainderCentroid: meshCentroid(remainder, point),
     metrics: {
       pieceVolume,
       remainderVolume,
@@ -1010,8 +1295,12 @@ export function computeCrossSectionFootprint(meshData: MeshData): CrossSectionFo
 /* -------------------------------------------------------------------------- */
 
 export interface PyramidSlot {
-  /** 槽位序号（按 5→4→3→2→1 的铺排顺序）。 */
+  /** 槽位序号（跨垛累计，从 0 开始连续递增）。 */
   readonly index: number;
+  /** 所在堆垛序号：每垛满 5→4→3→2→1 个槽位后自动进位。 */
+  readonly pileIndex: number;
+  /** 垛内槽位序号（0 起，用于本垛的层/列计算）。 */
+  readonly slotInPile: number;
   /** 层号，0 为最底层。 */
   readonly layer: number;
   /** 层内列号（从 0 开始）。 */
@@ -1020,7 +1309,7 @@ export interface PyramidSlot {
   readonly xLocal: number;
   /** 本地 y 坐标，按 STACK_LAYER_HEIGHT 递增。 */
   readonly yLocal: number;
-  /** 本地 z 坐标，单排码放恒为 0。 */
+  /** 本地 z 坐标，单排码放恒为 0；世界位置由场景层用 pileIndex 加垛间距偏移。 */
   readonly zLocal: number;
 }
 
@@ -1032,8 +1321,12 @@ export interface PyramidSlot {
  *   - yLocal 按 STACK_LAYER_HEIGHT（√3/2）递增，模拟圆木嵌槽式堆叠；
  *   - 单排码放，zLocal 恒为 0。
  *
- * @param index 槽位序号（0 起）。越界或非法输入返回 null。
- * @param baseWidth 底层根数，默认 5（5→4→3→2→1 共 15 个槽位）。
+ * `index` 是跨垛累计的连续槽位序号：一垛（默认 15 个槽位）码满后自动进位到
+ * 下一垛，返回值中的 `pileIndex` 表示第几垛，场景层据此叠加垛间距。
+ * 因此长局连劈 2–3 段原木后直接传累计计数即可，不会拿到 null。
+ *
+ * @param index 槽位序号（跨垛累计，0 起）。非整数或负数返回 null。
+ * @param baseWidth 底层根数，默认 5（5→4→3→2→1 共 15 个槽位/垛）。
  */
 export function computeStackPyramidSlot(index: number, baseWidth: number = 5): PyramidSlot | null {
   if (!Number.isInteger(index) || index < 0) return null;
@@ -1042,12 +1335,15 @@ export function computeStackPyramidSlot(index: number, baseWidth: number = 5): P
   const width = Math.floor(baseWidth);
   if (width < 1) return null;
 
-  const totalSlots = (width * (width + 1)) / 2;
-  if (index >= totalSlots) return null;
+  const slotsPerPile = (width * (width + 1)) / 2;
+  if (slotsPerPile < 1) return null;
+
+  const pileIndex = Math.floor(index / slotsPerPile);
+  const slotInPile = index % slotsPerPile;
 
   let layer = 0;
-  let offset = index;
-  while (offset >= width - layer) {
+  let offset = slotInPile;
+  while (layer < width && offset >= width - layer) {
     offset -= width - layer;
     layer += 1;
   }
@@ -1058,6 +1354,8 @@ export function computeStackPyramidSlot(index: number, baseWidth: number = 5): P
 
   return {
     index,
+    pileIndex,
+    slotInPile,
     layer,
     column,
     xLocal,
