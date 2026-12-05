@@ -132,7 +132,7 @@ evaluateWeakSpotAlignment(aimNormal, weakSpotAngle, toleranceDeg = 16);
 ### 验收命令
 
 ```bash
-pnpm test                # 核心层 42 例 + 渲染层 math/purity 105 例
+pnpm test                # 205 例：核心层 42 + math/purity 105 + 篝火场景 44 + 音频 14
 pnpm run typecheck:all   # 两层 tsc 零错误
 ```
 
@@ -144,3 +144,165 @@ pnpm run typecheck:all   # 两层 tsc 零错误
 2. 树干为闭合圆柱网格，侧面起伏归 `BARK`、上下端面归 `END_GRAIN`、树心纵向切片归 `HEARTWOOD`。
 3. 每根原木携带 `weakSpotAngle`（顺纹弱点方位角，弧度）与松脂/心材标记，供 `evaluateWeakSpotAlignment` 使用。
 4. 切后摆放直接用 `SliceResult.pieceCentroid` / `remainderCentroid` 定位，无需重新遍历顶点。
+
+## 篝火营地场景（`src/scene/campfire/` + `src/scene/CampfireScene.ts`）
+
+主场景 `CampfireScene`：暴风雪夜里的一处营地。核心资产是**五层嵌套 `LatheGeometry` + 自定义 GLSL 火焰**（不是锥体色块），外加龟裂红热炭床、覆雪花岗岩围石、交叉焦裂木柴、38 粒火星、雪原丘陵与随存柴数量增减的备柴垛。
+
+### 模块地图
+
+| 文件 | 职责 |
+| --- | --- |
+| `src/scene/CampfireScene.ts` | 门面：renderer / camera / OrbitControls / 月光+半球光 / 场景装配 / 音频接线 / 完整性自检 / 销毁 |
+| `src/scene/campfire/flame.ts` | 5 层嵌套 Lathe 火焰（`SplineCurve` 轮廓、层高/层半径系数、卧倒着色器 uniform 装配） |
+| `src/scene/campfire/flameShader.ts` | 顶点/片元 GLSL：FBM 湍流卷动、暴风雪风偏与阵风、加法柔光边缘渐变 |
+| `src/scene/campfire/firePit.ts` | 火塘：炭床（emissiveMap 脉动）、炭块颗粒、12 块覆雪花岗岩、6 根交叉木柴、3 层暖光晕 Sprite、火焰 PointLight |
+| `src/scene/campfire/textures.ts` | 纯 TS 程序化贴图：龟裂炭床 albedo/emissive、焦裂 emissive、光晕、粒子精灵 |
+| `src/scene/campfire/embers.ts` | 38 粒火星（Points + 自定义着色器，生命期循环 + 横向摆动 + 风偏） |
+| `src/scene/campfire/snowfield.ts` | 雪原地面、7 个雪堆丘陵、远景针叶林剪影、320 粒飘雪 |
+| `src/scene/campfire/campPile.ts` | 营地备柴垛：5→4→3→2→1 交错金字塔，随存柴数动态增减 |
+| `src/scene/campfire/audit.ts` | 纯函数自检：期望值推算 + 逐项比对（不 import three，可单测） |
+| `src/scene/campfire/random.ts` | 确定性伪随机（`randomUnit` / `randomUnit2`），保证每次进场画面一致 |
+
+### 火焰着色器（视觉核心）
+
+- **顶点**：4 倍频 FBM 湍流沿 `-Y` 卷动，叠加径向鼓胀与切向自转；`uWindDirection` + `uWindGust`（阵风 `pow(h, 1.55)`）把火焰顶部按暴风雪方向吹歪，越外层偏得越少。
+- **火舌撕裂**：上半截按次级噪声 `tongueMask = smoothstep(0.42, 0.78, noise) * smoothstep(0.24, 0.86, h)` 决定哪一块被削掉（横向内收 + 纵向压低），并把上半截的轮廓拆成彼此分离的火舌——只做整体缩放只会得到"光滑锥体"。
+- **片元**：底部炽白 → 中段橙 → 顶部赤红；用视线与法线夹角 `0.4 + 0.6 * pow(abs(dot(vViewNormal, vViewDirection)), 0.75)` 做 **Additive 柔光边缘渐变**（保留 0.4 基线，否则旋转体侧壁会把火焰压成一根亮柱）；叠加高度衰减、撕裂遮罩、湍流半透明调制与颗粒噪声。
+- **5 层嵌套**：高度系数 `[0.60, 0.72, 0.83, 0.93, 1.00]`，半径系数 `[1.00, 0.82, 0.64, 0.47, 0.32]`；内层颜色更亮更白（`0xfff6e2`），外层赤橙（`0xff2e05`）。材质 `AdditiveBlending` + `depthWrite: false` + `toneMapped: false`，层序由 `renderOrder` 固定。
+
+### 画面基线（无头渲染取证）
+
+![CampfireScene 篝火营地](docs/campfire-scene.png)
+
+上图由本机 Chrome 无头模式（SwiftShader 软件渲染）加载 `createCampfireScene()` 后直接取帧，**用于回归对照与自检**，不等于真机 GPU 的最终观感；真机仍需按目标机型复核帧率与色彩。
+
+渲染链路上踩过、且写进代码注释的三个坑：
+
+1. **点精灵必须按视口换算像素**：`gl_PointSize` 用固定系数（`240.0 / -viewPosition.z`）时，38 粒火星会算出上千像素的直径，加法混合直接糊成白屏。现在改为 `uSize`（世界尺寸 m）× `uPixelScale`（= 视口高 / `2·tan(fov/2)`），并随 `resize()` 重算。
+2. **非索引几何的顶点扰动必须按位置哈希**：石头用 `IcosahedronGeometry`（非索引），若按顶点序号抖动，相邻三角会被撕开，渲染成满屏黑色裂缝。现在抖动与顶点色都取自原始位置的哈希。
+3. **旋转体的 Additive 衰减要有基线**：纯 `pow(facing, n)` 会让侧壁完全透明，火焰只剩正对相机的一根光柱。
+
+### 商业级要素与自检
+
+| 要素 | 实现 | 自检项 |
+| --- | --- | --- |
+| 火焰 | 5 层 Lathe + GLSL | `flameLayers === 5`，层高递增、半径递减，内焰亮度高于外焰 |
+| 炭床 | 双层 Voronoi 龟裂 albedo + emissiveMap，脉动 | 炭床节点带 `map` 与 `emissiveMap`，推进动画后 `emissiveIntensity` 变化 |
+| 炭块 | 54 个 `InstancedMesh` 实例，30% 染成余烬红 | `count === 54` |
+| 围石 | 12 块花岗岩 + 顶部雪帽 | 雪帽节点数 = 围石数 |
+| 木柴 | 6 根交叉焦裂木柴（树皮 PBR + 焦裂 emissive 脉动） | `logCount === 6` |
+| 补光 | 火焰主光 PointLight + 炭床余烬补光（从下往上照亮木柴腹面） | 主光强度与距离取自 `CAMPFIRE` 配置 |
+| 暖光晕 | 3 层加法 Sprite | Sprite 数 = 3 且为加法混合 |
+| 火星 | 38 粒 Points | `emberCount === 38`，`aEmberParams` 为 vec4 × 38 |
+| 雪地 | 雪原 + 7 雪堆丘陵 + 16 棵针叶林 + 320 粒飘雪 | 丘陵数、飘雪顶点数 |
+| 备柴垛 | 5→4→3→2→1 交错金字塔（每垛 15 根，最多 6 垛） | 存柴 0→0 垛、1→1 垛、15→1 垛、16→2 垛、90→6 垛 |
+
+`CampfireScene.audit()` 返回 `CampfireAuditReport`（`ok` / 各要素计数 / `issues[]`），**场景装配少任何一项都会自报**，可在真机启动时直接打印。
+
+柴垛槽位复用核心层 `computeStackPyramidSlot(index, baseWidth = 5)`：每垛 15 个槽位按 5→4→3→2→1 分层，上层相对下层**错开半根直径**，形成交错金字塔；新增木柴从上方落入（0.55s 缓动 + 回弹），减少时缩小消失。
+
+### 已知边界（如实说明）
+
+- **BGM 不是完整编曲**：7 条 SFX 与 2 首 BGM 全部已是 ElevenLabs 真实产物；但 **Music API 需要付费套餐**（当前 key 为免费档，接口返回 HTTP 402 `paid_plan_required`），BGM 已自动降级为 Sound Effects API 的 `loop: true` 原生无缝循环**音乐音床**（素材真实，但不是编曲版配乐）。升级订阅后重跑 `--only=bgm` 即自动回到 Music API。
+- 篝火场景与劈柴场景的场景纯净语义相反：`ChoppingScene` 禁止出现 `campfire` / `flame` 等关键词（`src/scene/purity.ts`），而 `CampfireScene` 以篝火为主体，两棵场景图不可混用。
+- 火焰与飘雪为实时着色器，未做低配机型的降级开关；真机需按目标机型复核帧率。
+- **真机回归不在本仓库内完成**：微信小游戏运行壳（`game.js` + `project.config.json`）与 TS→JS 打包链路当前尚未建立（`minigame/` 只有运行时依赖声明），因此画面与音频的真机/模拟器回归需先补齐「运行壳 + 构建链路 + AppID」，再在微信开发者工具中模拟。仓库内现有证据是 `docs/campfire-scene.png`（无头 Chrome + SwiftShader 软件渲染近似）。
+
+## 音频子系统（`src/audio/`）
+
+BGM 与 SFX **双轨管线**：场景层只认 key，路径由 `AUDIO_MANIFEST` 统一映射。
+
+| 文件 | 职责 |
+| --- | --- |
+| `src/audio/types.ts` | 层间契约：`AudioContextLike` / `AudioContextFactory` / `AudioScheduler` / `AudioManifest` |
+| `src/audio/AudioManager.ts` | BGM 双轨交叉淡变、SFX 并发池、暂停/恢复快照、错误自愈、释放 |
+| `src/audio/manifest.ts` | 资源清单：2 首 BGM + 7 条 SFX |
+| `src/audio/wechat.ts` | 微信小游戏绑定（`wx.createInnerAudioContext` / `wx.onHide` / `wx.onShow`）+ 浏览器调试绑定 |
+| `src/audio/scheduler.ts` | 逐帧 / 定时两种调度器 |
+| `src/audio/constants.ts` | `DEFAULT_MAX_SFX_CONCURRENCY = 6`、`HARD_MAX_SFX_CONCURRENCY = 6`、`DEFAULT_BGM_FADE_MS = 400` |
+| `scripts/generate-audio.mjs` | 资产生成脚本（ElevenLabs 通道 A / 本地程序化通道 B），零第三方依赖 |
+
+### 硬指标
+
+1. **SFX 并发 ≤ 6**：固定 6 个槽位，池满时抢占 `startedAt` 最小（最老）的实例并**原地复用同一个 `InnerAudioContext`**，绝不新建第 7 个；每次播放递增 `playId` 丢弃过期事件。
+2. **BGM 400ms 交叉淡变**：新旧双轨等功率互补淡变，总时长严格等于 `fadeMs`（默认 400ms），淡变结束立即 `stop` 旧轨；`computeCrossfadeGains(progress)` 是可单测的纯函数。
+3. **前后台生命周期**：`wx.onHide` → `handleAppHide()` 暂停全部并打快照；`wx.onShow` → `handleAppShow()` **只恢复快照中原本在播的条目**。这是微信审核的硬要求（避免后台继续发声被驳回）。
+4. **静音与混音**：启动时调用 `wx.setInnerAudioOption({ obeyMuteSwitch: false, mixWithOther: true })`（老基础库缺失时静默跳过）。
+
+### 微信小游戏接入示例
+
+```ts
+import { AudioManager } from '../src/audio/AudioManager.ts';
+import { AUDIO_MANIFEST } from '../src/audio/manifest.ts';
+import { createWechatAudioBindings } from '../src/audio/wechat.ts';
+import { createCampfireScene } from '../src/scene/CampfireScene.ts';
+
+// 1) 平台绑定：微信环境用 InnerAudioContext，桌面调试自动退回 HTMLAudioElement。
+const bindings = createWechatAudioBindings();
+
+// 2) 音频管理器：并发上限 6、BGM 淡变 400ms。
+const audio = new AudioManager({
+  manifest: AUDIO_MANIFEST,
+  createContext: bindings.createContext,
+  scheduler: bindings.scheduler,
+  maxSfxConcurrency: 6,
+  bgmFadeMs: 400,
+  onError: (scope, key, message) => console.warn(`[audio:${scope}] ${key} → ${message}`),
+});
+
+// 3) 前后台：进入后台暂停、回到前台恢复。
+bindings.bindLifecycle(audio);
+
+// 4) 场景：入场即播篝火 BGM，切场景走 400ms 交叉淡变。
+const scene = createCampfireScene({
+  audio,
+  initialStoredWood: 23,
+  onError: (scope, message) => console.warn(`[campfire:${scope}] ${message}`),
+});
+
+scene.switchBgm('bgm_snow_chop'); // 400ms 平滑交叉淡变
+scene.playSfx('fire_crackle');     // 并发池内的短音效
+
+// 5) 主循环：微信小游戏用 requestAnimationFrame 驱动。
+function frame(): void {
+  scene.update(1 / 60);
+  requestAnimationFrame(frame);
+}
+frame();
+```
+
+> 仓库当前**没有打包链路**（无 vite/rollup 配置），上述代码按「微信小游戏 ESM 分包直接引用」的形态书写，实际落地需按目标工程的构建方式处理 `.ts` 扩展名与分包。
+
+### 音频资产：ElevenLabs 双通道
+
+`scripts/generate-audio.mjs` 提供两个通道：
+
+```bash
+# 通道 A：调用 ElevenLabs 生成（需要 API key；Music 另需付费套餐）
+export ELEVENLABS_API_KEY=...        # 或写入 ~/.dsh/secrets/elevenlabs.key
+node scripts/generate-audio.mjs --channel=elevenlabs
+node scripts/generate-audio.mjs --channel=elevenlabs --only=bgm   # 只重做 BGM，省额度
+
+# 通道 B：本地程序化合成（无 key 也能跑通整条管线）
+node scripts/generate-audio.mjs --channel=placeholder
+
+# 只对磁盘上已有文件重新做响度归一化，不调用 API、不消耗额度
+node scripts/generate-audio.mjs --normalize-only
+```
+
+- 通道 A 按官方文档调用 `POST https://api.elevenlabs.io/v1/music`（`model_id: music_v2_5`、`music_length_ms`、`force_instrumental`）与 `POST https://api.elevenlabs.io/v1/sound-generation`（`model_id: eleven_text_to_sound_v3`、`prompt_influence`）；key 只从 `ELEVENLABS_API_KEY` 或 `~/.dsh/secrets/elevenlabs.key` 读取，**不写入仓库**。
+- **无缝循环两条路径**：Music API 没有 `loop` 参数，脚本自行做尾部/头部 2s 交叉淡化拼回；Sound Effects API 支持 `loop: true`（仅 PCM/WAV），返回素材本身就是首尾匹配的循环，此时**不再交叉淡化**——实测交叉淡化会把本已匹配的接缝弄出断点（接缝比 0.20 → 1.76）。两条路径都用 `measureLoopContinuity` 校验接缝跳变 / 曲内最大相邻跳变之比（<1 即无缝）。
+- **响度归一化**：ElevenLabs 不做归一化，原始输出峰值跨度可达 45dB（本次 `chop_hit` 峰值 0.005 vs `log_drop` 0.863）。脚本对每个产物跑两遍归一化（`loudnorm=I=-18:TP=-1.5` + 按实测峰值的增益 + `alimiter`），使峰值统一在 -1dBFS 附近；RMS 差异保留，由 `src/audio/manifest.ts` 的逐条 `volume` 补偿（实测值记录在 `assets/audio/manifest.json` 的 `stats` 字段）。
+- 通道 B 用纯 Node + 系统 `ffmpeg` 合成**首尾严格对齐的无缝循环**（camp 为暖 pad、chop 为拨弦），供无 key 时跑通管线。
+- 产物清单见 `assets/audio/manifest.json`（key / 路径 / 时长 / 来源 / 字节数 / sha256 / 归一化增益 / 实测电平）；脚本结束时会核对清单与磁盘文件是否一一对应，磁盘有而清单没有的文件会自动补录并告警，不会静默不一致。
+
+> **当前状态（如实说明）**：9 个文件全部为 ElevenLabs 真实产物——7 条 SFX（`eleven_text_to_sound_v3`）+ 2 首 BGM（Sound Effects `loop: true` 原生无缝循环音床，因 Music API 付费墙自动降级），均已做响度归一化，实测接缝比 0.48 / 0.189（<1 即无缝）。升级 ElevenLabs 订阅后执行 `--channel=elevenlabs --only=bgm` 即可换成 Music API 的完整编曲。
+
+### 微信包体与 CDN 建议
+
+主包上限 4MB。当前音频合计约 680KB（7 条真实 SFX 约 80KB + 2 首真实 BGM 约 600KB；若换成 Music API 完整编曲预计每首 1~3MB），建议：
+
+- BGM 走 CDN + `wx.downloadFile` 缓存到 `wx.env.USER_DATA_PATH`，`InnerAudioContext.src` 指向本地缓存路径；
+- SFX 短促、体积小，随主包发布；
+- 换路径只需改 `src/audio/manifest.ts` 的 `src` 字段，调用方无需改动。

@@ -16,6 +16,7 @@
   },
   "include": [
     "src/game/**/*.ts",
+    "src/audio/**/*.ts",
     "src/scene/config.ts",
     "src/scene/purity*.ts",
     "src/scene/math/**/*.ts"
