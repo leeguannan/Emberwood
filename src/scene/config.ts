@@ -377,6 +377,242 @@ export const PILE = {
 } as const;
 
 /* -------------------------------------------------------------------------- */
+/* 篝火营地                                                                    */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 篝火营地（`CampfireScene`）的全部数值来源。
+ *
+ * 与劈柴专注视角的关系：`ChoppingScene` 的纯净红线禁止出现篝火，
+ * `CampfireScene` 则**以**篝火为主体，两者互斥、不可共用同一个场景图。
+ */
+export const CAMPFIRE = {
+  /* --- 火塘 ----------------------------------------------------------- */
+  /** 火塘内半径（m）：炭床与围石的内圈。 */
+  pitRadius: 1.16,
+  /** 火塘地面凹陷深度（m）：中心比外围低，做出下沉火塘。 */
+  pitDepth: 0.16,
+  /** 炭床半径（m）。 */
+  coalBedRadius: 0.94,
+  /** 炭床贴图边长（px），龟裂网络在此分辨率上生成。 */
+  coalBedTextureSize: 512,
+  /** 炭床脉动频率（Hz）：余烬明暗呼吸。 */
+  coalPulseHz: 0.42,
+  /** 炭块颗粒数量（火塘内的碎炭）。 */
+  coalChunkCount: 54,
+  /** 炭块最小半径（m）。 */
+  coalChunkRadiusMin: 0.055,
+  /** 炭块最大半径（m）。 */
+  coalChunkRadiusMax: 0.13,
+
+  /* --- 围石 ----------------------------------------------------------- */
+  /** 围石数量：12 块覆雪花岗岩。 */
+  stoneCount: 12,
+  /** 围石底半径（m）。 */
+  stoneRadius: 0.19,
+  /** 围石高度（m）。 */
+  stoneHeight: 0.44,
+  /** 围石顶面覆雪的雪线高度（m，局部坐标）。 */
+  snowLineHeight: 0.16,
+  /** 围石顶面覆雪厚度（m）。 */
+  snowCapThickness: 0.045,
+
+  /* --- 交叉木柴 ------------------------------------------------------- */
+  /** 交叉木柴数量：6 根。 */
+  logCount: 6,
+  /** 交叉木柴长度（m）。 */
+  logLength: 1.08,
+  /** 交叉木柴直径（m）。 */
+  logDiameter: 0.145,
+  /** 交叉木柴底端外扩半径（m，围成帐篷脚）。 */
+  logFootRadius: 0.82,
+  /** 交叉木柴顶端汇聚半径（m）。 */
+  logTopRadius: 0.13,
+  /** 焦裂火纹贴图边长（px）。 */
+  charTextureSize: 512,
+  /** 焦裂火纹脉动频率（Hz）。 */
+  charPulseHz: 1.35,
+
+  /* --- 火焰 ----------------------------------------------------------- */
+  /** 火焰嵌套层数：5 层 LatheGeometry。 */
+  flameLayers: 5,
+  /** 火焰高度（m）。 */
+  flameHeight: 1.68,
+  /** 火焰最大半径（m，外焰底部）。 */
+  flameRadius: 0.72,
+  /** 火焰周向分段数。 */
+  flameRadialSegments: 48,
+  /** 火焰纵向分段数。 */
+  flameHeightSegments: 42,
+  /** FBM 湍流尺度。 */
+  turbulenceScale: 3.6,
+  /** FBM 倍频数。 */
+  turbulenceOctaves: 4,
+  /** FBM 湍流卷动速度。 */
+  turbulenceScroll: 0.66,
+  /** 湍流横向位移强度（m）。 */
+  turbulenceAmount: 0.34,
+  /** 湍流自转强度（rad）。 */
+  turbulenceSwirl: 0.7,
+  /** 暴风雪风偏强度（m，火焰顶部的水平偏移量）。 */
+  windStrength: 0.46,
+  /** 暴风雪风向（单位向量，xz 平面；模长精确为 1，风自西北吹向东南）。 */
+  windDirection: { x: -0.8, z: 0.6 },
+  /** 阵风频率（Hz）：风偏强度在此频率上起伏。 */
+  windGustHz: 0.19,
+  /** 内层火焰的风偏继承系数（内层更直立，越小越直）。 */
+  windLayerFalloff: 0.62,
+  /** 火焰基础不透明度。 */
+  flameOpacity: 0.28,
+  /** 各层火焰亮度权重（由外焰到内焰）：外层厚而暗、内层薄而炽白。 */
+  flameLayerBrightness: [0.85, 0.7, 0.58, 0.48, 0.4],
+
+  /* --- 灯光与暖光晕 ---------------------------------------------------- */
+  /** 火焰点光源脉动频率（Hz）。 */
+  lightPulseHz: 1.85,
+  /** 火焰点光源基础强度。 */
+  fireLightIntensity: 3.8,
+  /** 炭床余烬补光强度：从炭床向上照亮木柴腹面与围石内壁。 */
+  emberLightIntensity: 1.3,
+  /** 火焰点光源脉动幅度（强度比例）。 */
+  fireLightPulseDepth: 0.26,
+  /** 火焰点光源距离衰减（m）。 */
+  fireLightDistance: 13,
+  /** 暖光晕 Sprite 层数。 */
+  glowLayers: 3,
+  /** 暖光晕 Sprite 尺寸（m，由内向外）。 */
+  glowScales: [1.15, 2.05, 3.0],
+  /** 暖光晕 Sprite 不透明度（由内向外）。 */
+  glowOpacities: [0.5, 0.24, 0.11],
+  /** 暖光晕贴图边长（px）。 */
+  glowTextureSize: 256,
+
+  /* --- 材质基调 -------------------------------------------------------- */
+  /** 焦裂火纹自发光强度基准（脉动围绕该值波动）。 */
+  charEmissiveIntensity: 0.85,
+  /** 炭床自发光强度基准（脉动围绕该值波动）。 */
+  coalBedEmissiveIntensity: 0.3,
+  /** 花岗岩基色。 */
+  graniteBaseColor: 0xcfd6e0,
+  /** 花岗岩顶点色亮度基准。 */
+  graniteVertexBrightness: 0.88,
+  /** 雪地基色（夜景色，避免过曝成白）。 */
+  snowGroundColor: 0x7c8b9f,
+  /** 雪堆基色。 */
+  snowDriftColor: 0x8b9aae,
+
+  /* --- 火星 ----------------------------------------------------------- */
+  /** 火星数量：38 粒。 */
+  emberCount: 38,
+  /** 火星上升高度（m）。 */
+  emberRiseHeight: 2.35,
+  /** 火星生命期（s）。 */
+  emberLifetime: 2.8,
+  /** 火星横向摆动幅度（m）。 */
+  emberSway: 0.34,
+  /** 火星点精灵世界尺寸（m，随距离衰减换算成屏幕像素）。 */
+  emberSize: 0.045,
+
+  /* --- 雪 ------------------------------------------------------------- */
+  /** 雪堆丘陵数量。 */
+  snowDriftCount: 7,
+  /** 雪堆丘陵最大半径（m）。 */
+  snowDriftRadius: 3.6,
+  /** 飘雪粒子数量。 */
+  snowfallCount: 320,
+  /** 飘雪覆盖半径（m）。 */
+  snowfallRadius: 15,
+  /** 飘雪下落速度（m/s）。 */
+  snowfallFallSpeed: 0.9,
+  /** 飘雪横向风速（m/s）。 */
+  snowfallWindSpeed: 1.5,
+
+  /* --- 备柴垛 --------------------------------------------------------- */
+  /** 备柴垛锚点（世界坐标）：篝火左后方的一排柴垛。 */
+  pileAnchor: { x: -2.62, y: 0, z: -2.18 },
+  /** 备柴垛底层根数（5→4→3→2→1）。 */
+  pileBaseWidth: 5,
+  /** 备柴垛柴径（m）。 */
+  pileLogDiameter: 0.26,
+  /** 单垛槽位数（5×6/2 = 15）。 */
+  pileSlotsPerPile: 15,
+  /** 相邻柴垛间距（m，沿 +X）。 */
+  pileSpacing: 1.46,
+  /** 备柴垛最大垛数（存柴上限）。 */
+  maxPiles: 6,
+  /** 备柴垛木柴长度（m）。 */
+  pileLogLength: 0.47,
+  /** 备柴垛单根落位动画时长（s）。 */
+  pileDropDuration: 0.55,
+} as const;
+
+/** 篝火场景相机。 */
+export const CAMPFIRE_CAMERA = {
+  /** 视场角（度）。 */
+  fov: 46,
+  /** 近裁剪面（m）。 */
+  near: 0.05,
+  /** 远裁剪面（m）。 */
+  far: 180,
+  /** 初始位置（m）。 */
+  position: { x: 2.05, y: 1.4, z: 2.78 },
+  /** 初始注视点（m）：篝火中心。 */
+  target: { x: 0, y: 0.8, z: 0 },
+  /** 极角下限（弧度）。 */
+  minPolarAngle: 0.46,
+  /** 极角上限（弧度）。 */
+  maxPolarAngle: 1.42,
+  /** 缩放下限（m）。 */
+  minDistance: 1.4,
+  /** 缩放上限（m）。 */
+  maxDistance: 8.2,
+  /** 阻尼系数。 */
+  dampingFactor: 0.075,
+  /** 水平旋转速度。 */
+  rotateSpeed: 0.55,
+  /** 缩放速度。 */
+  zoomSpeed: 0.8,
+  /** 自动旋转速度（弧度/分钟），0 表示关闭。 */
+  autoRotateSpeed: 0,
+} as const;
+
+/** 篝火场景灯光（夜色雪原 + 火焰暖光）。 */
+export const CAMPFIRE_LIGHTING = {
+  /** 月光方向（从场景指向光源）。 */
+  moonDirection: { x: 2.6, y: 4.8, z: -2.2 },
+  /** 月光强度。 */
+  moonIntensity: 0.55,
+  /** 月光颜色。 */
+  moonColor: 0xa9c6e4,
+  /** 半球光天顶色。 */
+  hemiSkyColor: 0x4a6b8f,
+  /** 半球光地面色。 */
+  hemiGroundColor: 0x1d2530,
+  /** 半球光强度。 */
+  hemiIntensity: 0.55,
+  /** 色调映射曝光（ACES Filmic）。 */
+  toneMappingExposure: 0.95,
+  /** 环境贴图强度（夜色雪原几乎不反射）。 */
+  envMapIntensity: 0.18,
+  /** 阴影贴图边长（px）。 */
+  shadowMapSize: 1024,
+  /** 阴影相机正交范围（m）。 */
+  shadowCamera: { left: -6.2, right: 6.2, top: 6.2, bottom: -6.2, near: 0.5, far: 26 },
+  /** 阴影偏移。 */
+  shadowBias: -0.0008,
+  /** 阴影法线偏移。 */
+  shadowNormalBias: 0.05,
+  /** 场景雾色（雪夜蓝灰）。 */
+  fogColor: 0x1a2532,
+  /** 雾起始距离（m）。 */
+  fogNear: 8,
+  /** 雾结束距离（m）。 */
+  fogFar: 42,
+  /** 背景色（雪夜蓝灰）。 */
+  backgroundColor: 0x1a2532,
+} as const;
+
+/* -------------------------------------------------------------------------- */
 /* 场景纯净红线                                                                */
 /* -------------------------------------------------------------------------- */
 

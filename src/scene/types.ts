@@ -272,3 +272,104 @@ export interface ChoppingScene {
   checkPurity(): readonly string[];
   dispose(): void;
 }
+
+/* -------------------------------------------------------------------------- */
+/* 篝火营地场景                                                                */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 篝火场景的音频桥。
+ *
+ * 刻意只声明最小接口：`src/scene/**` 不直接依赖 `src/audio/**`，
+ * 由接入层把 `AudioManager` 实例传进来即可（两者签名天然兼容）。
+ */
+export interface CampfireAudioBridge {
+  /** 播放 BGM（缺省 400ms 淡入）。 */
+  playBgm(key: string, options?: { readonly fadeMs?: number }): void;
+  /** 交叉淡变到另一首 BGM。 */
+  crossfadeBgm(key: string, fadeMs?: number): void;
+  /** 播放音效；并发池满时返回 false。 */
+  playSfx(key: string, options?: { readonly volume?: number }): boolean;
+  /** 小游戏切后台。 */
+  handleAppHide(): void;
+  /** 小游戏回前台。 */
+  handleAppShow(): void;
+}
+
+export interface CampfireSceneOptions {
+  /** 渲染画布；缺省时按 `container` 尺寸自动创建。 */
+  readonly canvas?: HTMLCanvasElement;
+  /** 挂载容器；缺省时使用传入的 canvas 或不挂载。 */
+  readonly container?: HTMLElement;
+  /** 外部渲染器（复用已有 WebGL 上下文）。 */
+  readonly renderer?: WebGLRenderer;
+  /** 外部场景（默认新建）。 */
+  readonly scene?: Scene;
+  /** 音频桥（可选；典型来源是 `src/audio/AudioManager.ts`）。 */
+  readonly audio?: CampfireAudioBridge;
+  /** 初始存柴数量（决定备柴垛的垛数与层数）。 */
+  readonly initialStoredWood?: number;
+  /** 运行期错误回调（scope：模块名）。 */
+  readonly onError?: (scope: string, message: string) => void;
+}
+
+/**
+ * 篝火营地完整性自检报告。
+ *
+ * 用来在没有真机渲染的环境里，用可测的数值证明"商业级视觉要素"确实在场：
+ * 火焰层数、围石数、交叉木柴数、炭块数、火星数、飘雪数、雪堆数、备柴垛状态。
+ */
+export interface CampfireAuditReport {
+  /** 是否全部达标。 */
+  readonly ok: boolean;
+  /** 实际火焰层数。 */
+  readonly flameLayers: number;
+  /** 期望火焰层数（config.CAMPFIRE.flameLayers）。 */
+  readonly expectedFlameLayers: number;
+  /** 围石数量。 */
+  readonly stoneCount: number;
+  /** 交叉木柴数量。 */
+  readonly logCount: number;
+  /** 炭块颗粒数量。 */
+  readonly coalChunkCount: number;
+  /** 火星数量。 */
+  readonly emberCount: number;
+  /** 飘雪粒子数量。 */
+  readonly snowfallCount: number;
+  /** 雪堆丘陵数量。 */
+  readonly driftCount: number;
+  /** 当前存柴数量。 */
+  readonly storedWood: number;
+  /** 当前柴垛数量。 */
+  readonly pileCount: number;
+  /** 未达标项说明。 */
+  readonly issues: readonly string[];
+}
+
+/**
+ * 篝火营地场景（主场景）。
+ *
+ * 视觉要素：5 层嵌套 LatheGeometry 火焰（自定义 GLSL，FBM 湍流 + 风偏）、
+ * 龟裂红热炭床（emissiveMap 脉动）、炭块颗粒、12 块覆雪花岗岩围石、
+ * 6 根带焦裂火纹的交叉木柴、加法暖光晕、38 粒火星、雪堆丘陵与飘雪，
+ * 以及随存柴数增减的 5→4→3→2→1 交错金字塔备柴垛。
+ */
+export interface CampfireScene {
+  readonly scene: Scene;
+  readonly camera: import('three').PerspectiveCamera;
+  readonly renderer: WebGLRenderer;
+  /** 当前存柴数量。 */
+  readonly storedWoodCount: number;
+  /** 设置存柴数量（备柴垛实时增减）。 */
+  setStoredWoodCount(count: number): void;
+  /** 切换 BGM（缺省 400ms 交叉淡变）；未接音频桥时为空操作。 */
+  switchBgm(key: string, fadeMs?: number): void;
+  /** 帧推进（秒）。 */
+  update(deltaSeconds: number): void;
+  /** 尺寸变化。 */
+  resize(width?: number, height?: number): void;
+  /** 完整性自检报告。 */
+  audit(): CampfireAuditReport;
+  /** 释放资源。 */
+  dispose(): void;
+}

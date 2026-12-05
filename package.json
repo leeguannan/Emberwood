@@ -8,7 +8,8 @@
     "test": "node --test \"src/**/*.test.ts\"",
     "typecheck": "tsc --noEmit",
     "typecheck:scene": "tsc --noEmit -p src/scene/tsconfig.json",
-    "typecheck:all": "tsc --noEmit && tsc --noEmit -p src/scene/tsconfig.json"
+    "typecheck:scene:test": "tsc --noEmit -p src/scene/tsconfig.test.json",
+    "typecheck:all": "tsc --noEmit && tsc --noEmit -p src/scene/tsconfig.json && tsc --noEmit -p src/scene/tsconfig.test.json"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
