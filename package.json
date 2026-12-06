@@ -9,7 +9,9 @@
     "typecheck": "tsc --noEmit",
     "typecheck:scene": "tsc --noEmit -p src/scene/tsconfig.json",
     "typecheck:scene:test": "tsc --noEmit -p src/scene/tsconfig.test.json",
-    "typecheck:all": "tsc --noEmit && tsc --noEmit -p src/scene/tsconfig.json && tsc --noEmit -p src/scene/tsconfig.test.json"
+    "typecheck:all": "tsc --noEmit && tsc --noEmit -p src/scene/tsconfig.json && tsc --noEmit -p src/scene/tsconfig.test.json && tsc --noEmit -p src/wechat/tsconfig.json && tsc --noEmit -p src/wechat/tsconfig.test.json",
+    "typecheck:wechat": "tsc --noEmit -p src/wechat/tsconfig.json",
+    "typecheck:wechat:test": "tsc --noEmit -p src/wechat/tsconfig.test.json"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

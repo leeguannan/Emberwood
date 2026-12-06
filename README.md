@@ -132,8 +132,8 @@ evaluateWeakSpotAlignment(aimNormal, weakSpotAngle, toleranceDeg = 16);
 ### 验收命令
 
 ```bash
-pnpm test                # 205 例：核心层 42 + math/purity 105 + 篝火场景 44 + 音频 14
-pnpm run typecheck:all   # 两层 tsc 零错误
+pnpm test                # 428 例：核心层 42 + math/purity 105 + 篝火场景 44 + 音频 14 + 微信适配层 223
+pnpm run typecheck:all   # 四层 tsc 零错误（root / scene / scene:test / wechat / wechat:test）
 ```
 
 ### Step 2 衔接约定（已实现）
@@ -306,3 +306,93 @@ node scripts/generate-audio.mjs --normalize-only
 - BGM 走 CDN + `wx.downloadFile` 缓存到 `wx.env.USER_DATA_PATH`，`InnerAudioContext.src` 指向本地缓存路径；
 - SFX 短促、体积小，随主包发布；
 - 换路径只需改 `src/audio/manifest.ts` 的 `src` 字段，调用方无需改动。
+
+## 微信社交与商业化（`src/wechat/`）
+
+主域侧的微信能力**全部收口在这一层**：场景层只 import `src/wechat/index.ts`，不直接摸 `wx.*`。
+这样 Web 预览、单测、微信真机共用同一份装配代码，上层不需要写任何 `if (isWechat)`。
+
+| 文件 | 职责 |
+| --- | --- |
+| `src/wechat/platform.ts` | 微信能力子集声明（全部字段可选）+ 时钟/存储/视口抽象，Node 与真机可互换 |
+| `src/wechat/cloudStorage.ts` | `wx.setUserCloudStorage` 上报：只升不降、3s 节流窗口、失败指数退避重试 |
+| `src/wechat/rankModel.ts` | 好友数据消毒与排序（竞赛排名 1,1,3）、分页、时长文案 |
+| `src/wechat/rankLayout.ts` | 排行榜排版与**命中区域**纯函数（渲染与点击共用同一套几何） |
+| `src/wechat/rankPainter.ts` | 排行榜绘制（自绘圆角路径，不用 `ctx.roundRect`） |
+| `src/wechat/openDataDomain.ts` | **开放数据域**运行时：收消息、拉好友、作画到 `sharedCanvas` |
+| `src/wechat/rankPanel.ts` | 主域弹窗：把 `sharedCanvas` 贴到叠层 Canvas、把点击换算成翻页/关闭 |
+| `src/wechat/rewardedAd.ts` | 激励视频广告：入口判定、每日次数、冷却、`onClose` 发奖 |
+| `src/wechat/share.ts` | 分享卡自绘 + `wx.shareAppMessage` |
+| `src/wechat/index.ts` | 门面 `createSocialLayer()`，四个子系统各自降级 |
+
+### 社交排行与分享
+
+1. **主域上报**：`social.report(bestSec, splits)` 写两个 key——`ranxin_best_sec`（守夜秒数）与 `ranxin_splits`（劈柴总数）。值一律存十进制字符串，**只升不降**；3 秒窗口内的多次调用合并成一次请求，失败按 1.5s/3s 指数退避重试两次，重试耗尽保持脏快照、下次上报自动补发。切后台 / 退前台调 `social.flush()` 强制冲掉。
+2. **好友守夜榜在子域画**：`getFriendCloudStorage` 只能在开放数据域调用，所以榜单是一个独立子域包（`game.json` 里用 `openDataContext` 指向它），入口**顶层**调用 `createOpenDataDomain({ api: wx })`——`wx.onMessage` 只有一次注册机会，晚了就收不到主域第一条消息。子域把每页画到 `wx.getSharedCanvas()`，主域 `social.render()` 把这张画布原样铺到叠层 Canvas 上（**不缩放**，缩放会露底缝）。
+3. **弹窗交互**：点面板外自动关闭（比逼玩家找 × 更顺手），滑动与点击用 12px 容差区分；旋屏后主域只发 `ranxin:rank:layout`，子域自持页码与数据、不重新拉取。
+4. **分享**：`social.share.share({ bestSec, splits, stage })` **自绘** 500×400 的 2D 卡片（篝火 / 柴垛两套场景文案），导出临时图当 `imageUrl`。不走截屏的原因有两条：启用开放域后 `canvas.toTempFilePath` 的产物只能用于分享/相册类接口；WebGL 默认 `preserveDrawingBuffer: false`，截屏常得到空白图。标题里的引导语「来燃薪替我守一会儿」由 `buildShareTitle` **预留额度**，不会因正文过长被切掉半句。
+
+> **容量上限**：`setUserCloudStorage` 每用户每游戏最多 128 个 key-value、每项 key+value ≤ 1KB。当前只占 2 个 key，远未触顶。
+
+### 克制型激励广告
+
+**不做插屏，不做弹窗。** 广告只在两种「玩家已经走投无路」的时刻，以轻提示入口出现：
+
+| 触发条件 | 奖励 | 文案 |
+| --- | --- | --- |
+| 火势 ≤ 22%（`FIRE_LOW_RATIO`） | 松脂引燃复燃 | 松脂引燃 / 最后一簇火苗… |
+| 体力 < 24 **且** 柴垛存量 ≤ 1 | 体力回满 + 护火松脂 | 体力补给 / 柴垛见底了… |
+
+两种条件**互斥**（复燃优先），所以界面上最多只有一个广告入口；条件不满足时 `evaluate()` 返回 `visible: false`，UI 上不该出现任何广告痕迹。
+
+硬约束：
+
+1. **每日 5 次上限**（`AD_DAILY_LIMIT`）+ **35 秒冷却**（`AD_COOLDOWN_MS`），跨日按本地时区换日重置（用 `getFullYear/getMonth/getDate` 而非 `toISOString`，否则东八区要到早八点才跨日）。
+2. **`onClose(res)` 是唯一发奖入口**，且必须 `res.isEnded === true`。基础库 < 2.1.0 拿不到 res（回调无参数）、或拿了但 `isEnded` 是 truthy 非布尔（如 `1`），**一律按未看完处理**。
+3. **中途关闭不计数，但落冷却**——不奖励，也不让玩家靠反复关闭刷入口。
+4. 发奖**先持久化再回调**：`onGrant` 抛错也不会丢奖励（`pending` 事务已落 `wx.setStorageSync`）。
+5. `show()` 失败不落冷却（避免网络抖一下就锁 35 秒）：先 `load()` 重试，再延迟 3s 最后试一次。
+6. 广告实例是小游戏**全局单例**，`dispose()` 只解引用、不调 `destroy()`；`onClose/onLoad/onError` 只在创建时注册一次（重复注册会多次回调）。
+
+### 门面用法
+
+```ts
+import { createSocialLayer, shouldOfferReward } from './src/wechat/index.ts';
+
+const social = createSocialLayer({
+  overlayCanvas,            // 主域 2D 叠层（贴好友榜）
+  adUnitId: 'adunit-xxxx',  // 省略则广告入口恒不可见
+  onReward: (kind) => game.grant(kind),   // kind: 'relight' | 'stamina'
+  onPanelClose: () => game.resume(),
+});
+
+// 每帧
+social.render();                      // true 表示这一帧被好友榜占用
+social.touchStart(x, y);              // true 表示被吃掉，别再传给劈柴
+
+// 战绩变化时（内部节流 + 只升不降）
+void social.report(bestSec, splits);
+
+// 火势 / 体力变化时
+const entry = social.ad.evaluate({ fireRatio, stamina, woodStack });
+if (shouldOfferReward(entry)) {
+  void social.ad.watch(entry.kind);
+}
+
+// 玩家点分享
+void social.share.share({ bestSec, splits, stage: 'campfire' });
+```
+
+### 已知边界（如实说明）
+
+- **子域包与 `game.json` 不在本仓库内**：本层只提供 `createOpenDataDomain()`，子域入口文件、`openDataContext` 目录、`project.config.json` 需按目标工程接入。仓库当前也没有构建链路。
+- **真机未回归**：所有验证都是 Node 侧单测与 tsc。SharedCanvas 贴图、头像加载、广告拉起必须在微信开发者工具与真机上验证；头像在开放域里只依赖 `onload/onerror`（子域没有可靠定时器），图迟迟不来就一直显示占位圆。
+- **分享卡的上限**：卡片是自绘的，不含玩家头像（开放域图片无法直接用于主域 2D 画布之外的地方），如需带头像要在主域另行下载绘制。
+
+### 验收命令
+
+```bash
+npm run typecheck:wechat        # 源码 tsc（lib 只有 ES2022，无 DOM —— 证明不碰宿主 API）
+npm run typecheck:wechat:test   # 含单测的 tsc
+node --test src/wechat/*.test.ts  # 223 例
+```
