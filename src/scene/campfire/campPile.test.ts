@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 
 import { Vector3 } from 'three';
 
+import { STACK_LAYER_HEIGHT } from '../../game/meshSlicer.ts';
 import { CAMPFIRE } from '../config.ts';
 import { createCampPile } from './campPile.ts';
 
@@ -14,6 +15,18 @@ function advance(pile: { update(elapsedSeconds: number): void }, seconds: number
     elapsed += step;
     pile.update(elapsed);
   }
+}
+
+/**
+ * 从木柴的 y 坐标反推它在哪一层。
+ *
+ * 层高是 `STACK_LAYER_HEIGHT × 柴径`（√3/2，交错嵌槽），
+ * 不是「一根直径」——用整数直径换算会把层号读错。
+ */
+function layerOf(y: number): number {
+  return Math.round(
+    (y - CAMPFIRE.pileLogDiameter * 0.5) / (CAMPFIRE.pileLogDiameter * STACK_LAYER_HEIGHT),
+  );
 }
 
 describe('createCampPile：5→4→3→2→1 交错金字塔备柴垛', () => {
@@ -47,9 +60,7 @@ describe('createCampPile：5→4→3→2→1 交错金字塔备柴垛', () => {
 
     const layerCounts = new Map<number, number>();
     for (const child of pile.group.children) {
-      const layer = Math.round(
-        (child.position.y - CAMPFIRE.pileLogDiameter * 0.5) / CAMPFIRE.pileLogDiameter,
-      );
+      const layer = layerOf(child.position.y);
       layerCounts.set(layer, (layerCounts.get(layer) ?? 0) + 1);
     }
     assert.deepEqual([...layerCounts.values()], [5, 4, 3, 2, 1]);
@@ -63,9 +74,7 @@ describe('createCampPile：5→4→3→2→1 交错金字塔备柴垛', () => {
 
     const layerOffsets = new Map<number, number[]>();
     for (const child of pile.group.children) {
-      const layer = Math.round(
-        (child.position.y - CAMPFIRE.pileLogDiameter * 0.5) / CAMPFIRE.pileLogDiameter,
-      );
+      const layer = layerOf(child.position.y);
       const offset = Number(
         ((child.position.x - CAMPFIRE.pileAnchor.x) / CAMPFIRE.pileLogDiameter).toFixed(3),
       );
@@ -75,6 +84,41 @@ describe('createCampPile：5→4→3→2→1 交错金字塔备柴垛', () => {
     }
     // 第二层 4 根：[-1.5, -0.5, 0.5, 1.5]，相对底层的整数偏移错开半根。
     assert.deepEqual([...(layerOffsets.get(1) ?? [])].sort((a, b) => a - b), [-1.5, -0.5, 0.5, 1.5]);
+    pile.dispose();
+  });
+
+  it('层高用交错贴合间距（√3/2 × 柴径），层间不留悬空缝隙', () => {
+    const pile = createCampPile({});
+    pile.setStoredCount(15);
+    advance(pile, 1);
+
+    // 底层柴心 = 柴径/2；第 n 层柴心 = 柴径/2 + n × (√3/2) × 柴径。
+    const expected = (layer: number): number =>
+      CAMPFIRE.pileLogDiameter * 0.5 + layer * STACK_LAYER_HEIGHT * CAMPFIRE.pileLogDiameter;
+    for (const child of pile.group.children) {
+      const layer = layerOf(child.position.y);
+      const actual = child.position.y;
+      assert.ok(
+        Math.abs(actual - expected(layer)) < 1e-6,
+        `第 ${layer} 层柴心 y=${actual}，期望 ${expected(layer)}（悬空缝隙）`,
+      );
+    }
+    pile.dispose();
+  });
+
+  it('immediate 载入：木柴直接落地，不悬在半空', () => {
+    const pile = createCampPile({});
+    pile.setStoredCount(9, { immediate: true });
+    for (const child of pile.group.children) {
+      const layer = layerOf(child.position.y);
+      const expected =
+        CAMPFIRE.pileLogDiameter * 0.5 + layer * STACK_LAYER_HEIGHT * CAMPFIRE.pileLogDiameter;
+      assert.ok(
+        Math.abs(child.position.y - expected) < 1e-6,
+        `immediate 载入后第 ${layer} 层柴仍在悬空：y=${child.position.y}`,
+      );
+      assert.equal(child.scale.x, 1, 'immediate 载入的柴必须是满尺寸');
+    }
     pile.dispose();
   });
 

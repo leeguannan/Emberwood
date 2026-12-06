@@ -982,3 +982,22 @@ function buildProceduralSet(setKey: SetKey, anisotropy: number): PbrTextureSet {
     aoMap: createDataTexture(maps.ao, spec.size, NoColorSpace, spec.repeat, anisotropy, `${setKey}-ao`),
   };
 }
+
+/**
+ * 单独生成一套树皮 PBR 贴图（程序化，不走 KTX2）。
+ *
+ * 为什么需要这个独立出口：篝火营地场景（`src/scene/campfire/**`）持有**自己的**
+ * 渲染器与场景树，**不能**复用劈柴场景的 `TextureLibrary`（那会引入 KTX2 加载器
+ * 与渲染器耦合）。但木屋 / 木棚 / 挡风墙的原木仍然需要树皮 PBR 才能摆脱
+ * 「纯色塑料圆柱」的观感，所以这里把树皮这一套单独开放出来。
+ *
+ * 平铺次数沿用 `config.TEXTURE_SETS.bark`（u:3 / v:1.6）。
+ *
+ * @param options 各向异性采样上限（缺省 4，够用且不占额外显存）。
+ */
+export function createBarkTextureSet(options?: {
+  /** 各向异性采样级别；缺省 4。 */
+  readonly anisotropy?: number;
+}): PbrTextureSet {
+  return buildProceduralSet('bark', options?.anisotropy ?? 4);
+}

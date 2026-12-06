@@ -83,7 +83,7 @@ export interface CampHudRect {
 
 export type CampHudAction =
   | 'addFuel' | 'storeTimber' | 'buildCabin' | 'brewTea' | 'brewPotato' | 'toggleZen'
-  | 'petFox' | 'toggleDivert' | 'returnToCamp';
+  | 'petFox' | 'toggleDivert' | 'goChopping' | 'returnToCamp';
 
 export interface CampHudButton {
   readonly action: CampHudAction;
@@ -246,8 +246,13 @@ const FONT_STACK = '"PingFang SC","Microsoft YaHei","Hiragino Sans GB",sans-seri
  * 这就是规格里那排按钮：添柴 → 存入建材库 → 建造 → 煮茶 → 烤红薯 → 禅意。
  * `petFox`（轻抚雪狐）**不在行内**：雪狐本人在场景里，点击由 3D 场景承接；
  * 若上层确实要在 HUD 里放一个雪狐按钮，可通过 `mergeCampHudButtons` 用模型自带的矩形接入。
+ *
+ * `goChopping`（去劈柴）是营地页通往劈柴页的**主入口**：
+ * 劈柴页是营地的「产出动作」，没有入口就等于整条玩法闭环断在这里。
+ * 它排在第一位——营地页一打开，最想做的事就是去劈柴。
  */
 export const CAMP_HUD_BUTTON_ACTIONS: readonly CampHudAction[] = [
+  'goChopping',
   'addFuel',
   'storeTimber',
   'buildCabin',
@@ -261,6 +266,7 @@ export const CAMP_HUD_BUTTON_ACTIONS: readonly CampHudAction[] = [
 
 /** 各动作的默认文案（模型会用更具体的文案覆盖，例如「添柴 +32s」）。 */
 const DEFAULT_BUTTON_LABELS: Record<CampHudAction, string> = {
+  goChopping: '去劈柴',
   addFuel: '添柴',
   storeTimber: '存入建材',
   buildCabin: '建造',
@@ -302,7 +308,10 @@ export function computeCampHudLayout(viewport: CampHudViewport): CampHudLayout {
   const panelHeight =
     (PANEL_PADDING * 2 + COUNTDOWN_HEIGHT + FIRE_BAR_GAP + FIRE_BAR_HEIGHT + PANEL_CAPTION_HEIGHT) *
     scale;
-  const panelX = contentLeft + contentWidth - pad - panelWidth;
+  // 面板贴**视口**右上角，而不是内容列的右上角。
+  // 内容列在宽屏下是居中的 430px 窄条：若按内容列定位，面板会浮在
+  // 画面中上偏右的位置（离真正的右上角差着几百像素），读起来像 bug。
+  const panelX = viewportWidth - pad - panelWidth;
   const panelY = safeTop + pad;
 
   const firePanel: CampHudRect = {
@@ -336,19 +345,32 @@ export function computeCampHudLayout(viewport: CampHudViewport): CampHudLayout {
   const gap = BUTTON_GAP * scale;
   const usable = contentWidth - pad * 2;
   const count = CAMP_HUD_BUTTON_ACTIONS.length;
-  const slotWidth = Math.max(1, (usable - gap * (count - 1)) / count);
-  const buttons: CampHudButton[] = CAMP_HUD_BUTTON_ACTIONS.map((action, index) => ({
-    action,
-    rect: {
-      x: contentLeft + pad + index * (slotWidth + gap),
-      y: rowTop,
-      width: slotWidth,
-      height: rowHeight,
-    },
-    label: DEFAULT_BUTTON_LABELS[action] ?? action,
-    enabled: true,
-    accent: action === 'addFuel' ? 'warm' : 'calm',
-  }));
+  // 「去劈柴」是营地页的主入口，给它**两格宽**：
+  // 八颗按钮挤在 375px 宽的行里，若一律等分，最宽的「存入建材」只剩 40px，
+  // 四个字只能拆成两行读。主入口独占两格，进出意图才一眼可辨。
+  const primaryUnits = 2;
+  const totalUnits = count + (primaryUnits - 1);
+  // 间隙数 = count：槽位之间 count-1 个，主入口内部的 1 个也算进来。
+  const unitWidth = Math.max(1, (usable - gap * count) / totalUnits);
+  const buttons: CampHudButton[] = [];
+  let cursorX = contentLeft + pad;
+  for (const [index, action] of CAMP_HUD_BUTTON_ACTIONS.entries()) {
+    const units = index === 0 ? primaryUnits : 1;
+    const width = unitWidth * units + gap * (units - 1);
+    buttons.push({
+      action,
+      rect: {
+        x: cursorX,
+        y: rowTop,
+        width,
+        height: rowHeight,
+      },
+      label: DEFAULT_BUTTON_LABELS[action] ?? action,
+      enabled: true,
+      accent: action === 'goChopping' || action === 'addFuel' ? 'warm' : 'calm',
+    });
+    cursorX += width + gap;
+  }
 
   return {
     viewportWidth,

@@ -36,8 +36,14 @@ export interface CampPile {
   readonly storedCount: number;
   /** 当前柴垛数量。 */
   readonly pileCount: number;
-  /** 设置存柴数量（自动增减柴垛）。 */
-  setStoredCount(count: number): void;
+  /**
+   * 设置存柴数量（自动增减柴垛）。
+   *
+   * `options.immediate` 为 true 时跳过落入动画：木柴直接以最终姿态落地。
+   * 场景初始化载入已有存柴必须走这条路径，否则整垛木柴会从上方掉下来、
+   * 在落地前悬空成一排。
+   */
+  setStoredCount(count: number, options?: { readonly immediate?: boolean }): void;
   /** 更新动画（传入累计秒数）。 */
   update(elapsedSeconds: number): void;
   /** 释放几何体与材质。 */
@@ -109,7 +115,10 @@ export function createCampPile(options: {
     const anchor = CAMPFIRE.pileAnchor;
     return {
       x: anchor.x + slot.pileIndex * CAMPFIRE.pileSpacing + slot.xLocal * CAMPFIRE.pileLogDiameter,
-      y: CAMPFIRE.pileLogDiameter * 0.5 + slot.layer * CAMPFIRE.pileLogDiameter,
+      // 层高必须用 slot.yLocal（= layer * √3/2），也就是交错贴合间距：
+      // 上下层的圆木是嵌在彼此的凹槽里，不是「一根直径」地摞上去。
+      // 用整数 layer * 直径会在每层之间留出 (1 - √3/2) ≈ 0.134 倍直径的悬空缝隙。
+      y: CAMPFIRE.pileLogDiameter * 0.5 + slot.yLocal * CAMPFIRE.pileLogDiameter,
       z: anchor.z + (randomUnit(slotIndex * 7.7 + 1.3) - 0.5) * CAMPFIRE.pileLogDiameter * 0.18,
       yaw: (randomUnit(slotIndex * 13.1 + 2.7) - 0.5) * 0.05,
     };
@@ -130,8 +139,9 @@ export function createCampPile(options: {
     return mesh;
   }
 
-  function setStoredCount(count: number): void {
+  function setStoredCount(count: number, options?: { readonly immediate?: boolean }): void {
     const target = Math.min(Math.max(Math.floor(count), 0), maxCount);
+    const immediate = options?.immediate === true;
     if (target === storedCount) return;
 
     // 减少：超出目标的木柴进入退场流程。
@@ -151,13 +161,20 @@ export function createCampPile(options: {
         if (existing.has(slotIndex)) continue;
         const mesh = createLogMesh(slotIndex);
         if (!mesh) continue;
-        mesh.scale.setScalar(0.001);
-        mesh.position.y += CAMPFIRE.pileLogDiameter * 2.4;
+        if (immediate) {
+          // 初始化载入已有存柴：直接以最终姿态落地，不播落入动画。
+          // 否则整垛木柴会先悬在半空再逐根落下。
+          mesh.scale.setScalar(1);
+          mesh.position.y = resolvePlacement(slotIndex)?.y ?? mesh.position.y;
+        } else {
+          mesh.scale.setScalar(0.001);
+          mesh.position.y += CAMPFIRE.pileLogDiameter * 2.4;
+        }
         group.add(mesh);
         logs.push({
           slotIndex,
           mesh,
-          enterProgress: 0,
+          enterProgress: immediate ? 1 : 0,
           leaving: false,
           leaveProgress: 0,
         });

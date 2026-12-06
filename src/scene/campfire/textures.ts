@@ -8,6 +8,9 @@ import {
   UnsignedByteType,
 } from 'three';
 
+import { createBarkTextureSet } from '../textures.ts';
+import type { PbrTextureSet } from '../types.ts';
+
 /**
  * 篝火营地程序化贴图库。
  *
@@ -37,6 +40,13 @@ export interface CampfireTextureSet {
   readonly emberSprite: DataTexture;
   /** 飘雪点精灵贴图。 */
   readonly snowSprite: DataTexture;
+  /**
+   * 树皮 PBR 四通道（albedo / normal / roughness / ao）。
+   *
+   * 木屋、木棚、挡风墙、备柴垛的原木都复用这一套，
+   * 否则纯色圆柱在夜景里会读成「塑料管子」。
+   */
+  readonly bark: PbrTextureSet;
   /** 释放所有贴图占用的 GPU 资源。 */
   dispose(): void;
 }
@@ -363,6 +373,7 @@ export function createCampfireTextures(options: CampfireTextureOptions = {}): Ca
   const glow = buildGlow(glowSize);
   const emberSprite = buildPointSprite(64, [1, 0.96, 0.82], [1, 0.42, 0.1], 2.2);
   const snowSprite = buildPointSprite(32, [1, 1, 1], [0.72, 0.82, 0.94], 1.6);
+  const bark = createBarkTextureSet();
 
   return {
     coalBedAlbedo: coalBed.albedo,
@@ -371,6 +382,7 @@ export function createCampfireTextures(options: CampfireTextureOptions = {}): Ca
     glow,
     emberSprite,
     snowSprite,
+    bark,
     dispose(): void {
       coalBed.albedo.dispose();
       coalBed.emissive.dispose();
@@ -378,6 +390,10 @@ export function createCampfireTextures(options: CampfireTextureOptions = {}): Ca
       glow.dispose();
       emberSprite.dispose();
       snowSprite.dispose();
+      bark.albedo.dispose();
+      bark.normalMap.dispose();
+      bark.roughnessMap.dispose();
+      bark.aoMap.dispose();
     },
   };
 }

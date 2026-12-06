@@ -56,6 +56,7 @@ export function createCampfireSnowfield(options: {
   const groundGeometry = new PlaneGeometry(74, 74, 118, 118);
   {
     const position = groundGeometry.getAttribute('position');
+    const colors = new Float32Array(position.count * 3);
     for (let index = 0; index < position.count; index += 1) {
       const x = position.getX(index);
       const y = position.getY(index);
@@ -64,13 +65,27 @@ export function createCampfireSnowfield(options: {
       const noise = fbm2(x * 0.08 + 12.5, y * 0.08 + 4.25, 4, 77, 4) - 0.5;
       const ripple = fbm2(x * 0.31 + 3.5, y * 0.31 + 8.75, 4, 421, 3) - 0.5;
       position.setZ(index, (noise * 2.6 + ripple * 0.5) * far - far * 0.15);
+
+      // 顶点色：营地中心的雪被踩踏过（略暗、略暖），向外逐渐转成冷白，
+      // 再往远处压成夜色里的深蓝灰。整张雪地因此有连续的明暗过渡，
+      // 不需要再额外铺一块硬边圆盘（那块圆盘就是原来雪地上那道突兀白圈）。
+      const trampled = 1 - smoothstep(0.6, 3.4, distance);
+      const night = smoothstep(9, 30, distance);
+      const grain = fbm2(x * 0.55 + 3.1, y * 0.55 + 6.7, 4, 913, 3);
+      const shade = 0.92 + grain * 0.16 - trampled * 0.16 - night * 0.34;
+      // 踩踏区偏暖（雪被压实后反照灰土），远处偏冷蓝。
+      colors[index * 3] = shade * (1 - night * 0.06 + trampled * 0.05);
+      colors[index * 3 + 1] = shade * (1 + night * 0.01);
+      colors[index * 3 + 2] = shade * (1 + night * 0.12 - trampled * 0.05);
     }
     position.needsUpdate = true;
+    groundGeometry.setAttribute('color', new BufferAttribute(colors, 3));
     groundGeometry.computeVertexNormals();
   }
   groundGeometry.rotateX(-Math.PI / 2);
   const groundMaterial = new MeshStandardMaterial({
     color: new Color(CAMPFIRE.snowGroundColor),
+    vertexColors: true,
     roughness: 0.93,
     metalness: 0,
   });
@@ -119,9 +134,18 @@ export function createCampfireSnowfield(options: {
   /* ---------------------------------------------------------------------- */
   /* 远景针叶林：被雪与雾吞没的暗色剪影，撑起雪原纵深                          */
   /* ---------------------------------------------------------------------- */
+  // 树冠分两种材质：下层是压暗的冷绿（夜色里的针叶），上层是带月光冷蓝的
+  // 雪顶。纯黑的三角锥读起来是「贴上去的剪影」，加上雪顶才有厚度。
   const treeMaterial = new MeshStandardMaterial({
-    color: new Color(0x1d2a36),
+    color: new Color(0x22303a),
     roughness: 1,
+    metalness: 0,
+    flatShading: true,
+  });
+  const snowCapMaterial = new MeshStandardMaterial({
+    // 冷蓝白：月光的颜色，不是纯白。纯白在夜景里会立刻跳出画面。
+    color: new Color(0x9fb6cf),
+    roughness: 0.88,
     metalness: 0,
     flatShading: true,
   });
@@ -130,7 +154,7 @@ export function createCampfireSnowfield(options: {
     roughness: 1,
     metalness: 0,
   });
-  disposables.push(treeMaterial, trunkMaterial);
+  disposables.push(treeMaterial, snowCapMaterial, trunkMaterial);
 
   const treeCount = 16;
   const radiusScale = 0.62;
@@ -140,7 +164,13 @@ export function createCampfireSnowfield(options: {
     const geometry = new ConeGeometry(radiusScale * scale, heightScale * scale, 7);
     return geometry;
   });
-  disposables.push(...coneGeometries);
+  // 雪顶：比树冠略小、略高的锥体，压在树冠顶上形成「帽檐」。
+  const snowCapGeometries = [0, 1, 2].map((tier) => {
+    const scale = 1 - tier * 0.27;
+    const geometry = new ConeGeometry(radiusScale * scale * 0.82, heightScale * scale * 0.42, 7);
+    return geometry;
+  });
+  disposables.push(...coneGeometries, ...snowCapGeometries);
   const trunkGeometry = new CylinderGeometry(0.07, 0.1, 0.6, 6);
   disposables.push(trunkGeometry);
 
@@ -160,10 +190,17 @@ export function createCampfireSnowfield(options: {
 
     for (let tier = 0; tier < coneGeometries.length; tier += 1) {
       const geometry = coneGeometries[tier];
-      if (!geometry) continue;
+      const capGeometry = snowCapGeometries[tier];
+      if (!geometry || !capGeometry) continue;
+      const coneY = 0.62 + tier * 0.72 * (1 - tier * 0.1);
       const cone = new Mesh(geometry, treeMaterial);
-      cone.position.y = 0.62 + tier * 0.72 * (1 - tier * 0.1);
+      cone.position.y = coneY;
       tree.add(cone);
+      // 雪顶只盖住树冠的上半段：整体抬到锥体顶部再往下压一点。
+      const cap = new Mesh(capGeometry, snowCapMaterial);
+      cap.name = `campfire-spruce-cap-${index}-${tier}`;
+      cap.position.y = coneY + heightScale * scale * 0.29;
+      tree.add(cap);
     }
     group.add(tree);
   }
@@ -263,12 +300,36 @@ export function createCampfireSnowfield(options: {
   disposables.push(snowGeometry, snowMaterial);
 
   /* ---------------------------------------------------------------------- */
-  /* 营地中心踏实的雪垫（防止篝火悬在雪面上）                                    */
+  /* 营地中心的踏雪凹面                                                       */
   /* ---------------------------------------------------------------------- */
-  const padGeometry = new CircleGeometry(CAMPFIRE.pitRadius * 1.34, 48);
+  // 原来这里铺了一块半径 1.55m 的**不透明纯白圆盘**（campfire-snow-pad），
+  // 结果在雪地上留下一圈生硬的白色边缘，像贴了张纸。
+  // 现在改成一块半径更大、边缘按 smoothstep 淡出的薄凹面：
+  // 中心略低（被踩实）、颜色略暖，外圈完全透明，融进雪地本身。
+  const padRadius = CAMPFIRE.pitRadius * 2.1;
+  const padGeometry = new CircleGeometry(padRadius, 64);
+  {
+    const position = padGeometry.getAttribute('position');
+    const colors = new Float32Array(position.count * 4);
+    for (let index = 0; index < position.count; index += 1) {
+      const x = position.getX(index);
+      const y = position.getY(index);
+      const radius = Math.min(Math.hypot(x, y) / padRadius, 1);
+      // 中心下沉一点点，外圈抬起一点点，形成连续的浅碟。
+      position.setZ(index, -0.012 * (1 - radius * radius));
+      const fade = 1 - smoothstep(0.35, 1, radius);
+      colors[index * 4] = 0.74;
+      colors[index * 4 + 1] = 0.78;
+      colors[index * 4 + 2] = 0.86;
+      colors[index * 4 + 3] = fade * 0.55;
+    }
+    padGeometry.setAttribute('color', new BufferAttribute(colors, 4));
+  }
   padGeometry.rotateX(-Math.PI / 2);
   const padMaterial = new MeshStandardMaterial({
-    color: new Color(0xc7d6e9),
+    vertexColors: true,
+    transparent: true,
+    depthWrite: false,
     roughness: 0.95,
     metalness: 0,
   });

@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { BoxGeometry, Group, Mesh, Object3D, PointLight } from 'three';
+import { BoxGeometry, Group, Mesh, Object3D, PerspectiveCamera, PointLight, Raycaster, Vector2, Vector3 } from 'three';
 
-import { CAMP_STRUCTURE } from '../config.ts';
+import { CAMPFIRE_CAMERA, CAMP_STRUCTURE } from '../config.ts';
 import { createCabinStructure } from './cabin.ts';
 
 /** 阶段子组名：三阶固定命名，单测与场景装配共用同一套。 */
@@ -260,6 +260,163 @@ describe('createCabinStructure：三阶的几何与材质', () => {
     // 窗扇几何：Y = 窗高，Z = 窗宽。
     assert.equal(window.geometry.parameters.height, cfg.windowHeight);
     assert.equal(window.geometry.parameters.depth, cfg.windowWidth);
+    cabin.dispose();
+  });
+
+  it('阶段 3：门板与玻璃站在原木墙最前面之前，洞口切边落在它们背面之后', () => {
+    const cabin = createCabinStructure();
+    cabin.setStage(3);
+    const house = stageGroup(cabin.group, STAGE_NAMES.cabin);
+    const cfg = CAMP_STRUCTURE.cabin;
+    // 原木墙轴心在墙心线 frontX，圆柱最前表面 = frontX - logDiameter * 0.5。
+    const frontX = -cfg.depth * 0.5;
+    const logFront = frontX - cfg.logDiameter * 0.5;
+
+    const door = house.getObjectByName('cabin-cabin-door') as Mesh;
+    const glass = house.getObjectByName('cabin-cabin-window-right') as Mesh;
+    for (const [name, panel] of [
+      ['门板', door],
+      ['玻璃', glass],
+    ] as const) {
+      const thickness = (panel.geometry as BoxGeometry).parameters.width;
+      const faceX = panel.position.x - thickness * 0.5;
+      assert.ok(
+        faceX < logFront,
+        `${name}正面应站到原木最前表面之前，实际 faceX=${faceX} logFront=${logFront}`,
+      );
+      // 正面与原木表面之间要留出可见的净空，不能埋进原木里。
+      assert.ok(
+        logFront - faceX < cfg.logDiameter * 0.5,
+        `${name}不该深陷进原木墙里`,
+      );
+    }
+    cabin.dispose();
+  });
+
+  it('阶段 3：窗套浮在墙前面，不插进圆柱原木（插进去就是黑斜条）', () => {
+    const cabin = createCabinStructure();
+    cabin.setStage(3);
+    const house = stageGroup(cabin.group, STAGE_NAMES.cabin);
+    const cfg = CAMP_STRUCTURE.cabin;
+    const frontX = -cfg.depth * 0.5;
+    const logFront = frontX - cfg.logDiameter * 0.5;
+
+    const flanges = house.children.filter((node) => {
+      const name = node.name;
+      return (
+        name.startsWith('cabin-cabin-window-jamb-') ||
+        name.startsWith('cabin-cabin-window-sill-') ||
+        name.startsWith('cabin-cabin-door-jamb-') ||
+        name === 'cabin-cabin-door-lintel'
+      );
+    }) as Mesh[];
+    assert.ok(flanges.length > 0, '应有门套与窗套');
+    for (const flange of flanges) {
+      const thickness = (flange.geometry as BoxGeometry).parameters.width;
+      const backX = flange.position.x + thickness * 0.5;
+      assert.ok(
+        backX <= logFront + 1e-6,
+        `${flange.name} 背面不能插进原木：backX=${backX} logFront=${logFront}`,
+      );
+    }
+    cabin.dispose();
+  });
+
+  it('阶段 3：窗棂与玻璃不共面（探进玻璃一点，避免 Z-fighting 闪成斜条）', () => {
+    const cabin = createCabinStructure();
+    cabin.setStage(3);
+    const house = stageGroup(cabin.group, STAGE_NAMES.cabin);
+    const glass = house.getObjectByName('cabin-cabin-window-right') as Mesh;
+    const mullion = house.getObjectByName('cabin-cabin-window-mullion-right') as Mesh;
+    assert.ok(glass instanceof Mesh && mullion instanceof Mesh);
+
+    const glassFaceX = glass.position.x - (glass.geometry as BoxGeometry).parameters.width * 0.5;
+    const mullionBackX = mullion.position.x + (mullion.geometry as BoxGeometry).parameters.width * 0.5;
+    assert.ok(
+      mullionBackX > glassFaceX + 1e-6,
+      `窗棂背面应探进玻璃一点，不能与玻璃正面共面：mullionBack=${mullionBackX} glassFace=${glassFaceX}`,
+    );
+    cabin.dispose();
+  });
+
+  it('阶段 3：从营地相机朝窗户打射线，窗前没有任何构件（黑斜条就是被挡出来的）', () => {
+    const cabin = createCabinStructure({ initialStage: 3 });
+    cabin.group.updateMatrixWorld(true);
+    const house = stageGroup(cabin.group, STAGE_NAMES.cabin);
+
+    // 验收口径就是玩家实际看到的那台相机：营地相机朝火塘，木屋在它正对面。
+    const camera = new PerspectiveCamera(
+      CAMPFIRE_CAMERA.fov,
+      1440 / 810,
+      CAMPFIRE_CAMERA.near,
+      CAMPFIRE_CAMERA.far,
+    );
+    camera.position.set(
+      CAMPFIRE_CAMERA.position.x,
+      CAMPFIRE_CAMERA.position.y,
+      CAMPFIRE_CAMERA.position.z,
+    );
+    camera.lookAt(CAMPFIRE_CAMERA.target.x, CAMPFIRE_CAMERA.target.y, CAMPFIRE_CAMERA.target.z);
+    camera.updateMatrixWorld(true);
+
+    const raycaster = new Raycaster();
+    const ndc = new Vector2();
+    for (const side of ['left', 'right'] as const) {
+      const glass = house.getObjectByName(`cabin-cabin-window-${side}`);
+      assert.ok(glass instanceof Mesh, `缺少玻璃 ${side}`);
+      glass.geometry.computeBoundingBox();
+      const box = glass.geometry.boundingBox;
+      assert.ok(box);
+
+      // 窗扇四角投到屏幕上的矩形，往里收 12% 避开边框角落的透视毛刺。
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minY = Infinity;
+      let maxY = -Infinity;
+      for (const x of [box.min.x, box.max.x]) {
+        for (const y of [box.min.y, box.max.y]) {
+          for (const z of [box.min.z, box.max.z]) {
+            const projected = glass.localToWorld(new Vector3(x, y, z)).project(camera);
+            minX = Math.min(minX, projected.x);
+            maxX = Math.max(maxX, projected.x);
+            minY = Math.min(minY, projected.y);
+            maxY = Math.max(maxY, projected.y);
+          }
+        }
+      }
+      const insetX = (maxX - minX) * 0.12;
+      const insetY = (maxY - minY) * 0.12;
+      minX += insetX;
+      maxX -= insetX;
+      minY += insetY;
+      maxY -= insetY;
+
+      let glassHits = 0;
+      let total = 0;
+      for (let ix = 0; ix < 11; ix += 1) {
+        for (let iy = 0; iy < 11; iy += 1) {
+          ndc.set(
+            minX + ((maxX - minX) * ix) / 10,
+            minY + ((maxY - minY) * iy) / 10,
+          );
+          raycaster.setFromCamera(ndc, camera);
+          const first = raycaster.intersectObject(cabin.group, true)[0];
+          if (!first) continue;
+          const name = first.object.name ?? '';
+          total += 1;
+          if (name === `cabin-cabin-window-${side}`) glassHits += 1;
+          assert.ok(
+            name.startsWith('cabin-cabin-window-'),
+            `窗 ${side} 前方被 ${name} 挡住了（暖光窗上的黑斜条就是这么来的）`,
+          );
+        }
+      }
+      assert.ok(total > 0, `窗 ${side} 没有采样到任何命中`);
+      assert.ok(
+        glassHits / total >= 0.4,
+        `窗 ${side} 应当大面积露出玻璃，实际玻璃占比 ${glassHits}/${total}`,
+      );
+    }
     cabin.dispose();
   });
 });

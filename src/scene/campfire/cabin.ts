@@ -30,7 +30,7 @@ import {
 } from 'three';
 
 import { CAMP_STRUCTURE } from '../config.ts';
-import type { CabinStructure } from '../types.ts';
+import type { CabinStructure, PbrTextureSet } from '../types.ts';
 
 export type { CabinStructure };
 
@@ -81,8 +81,13 @@ const RAFTER_TAIL_LENGTH = 0.34;
 /** 门窗套色（深棕，用来压住洞口边缘）。 */
 const TRIM_COLOR = 0x4a3423;
 
-/** 窗台距墙脚的距离（m）：config 未规定窗位，取一个能看见窗、又不挡门的高度。 */
-const WINDOW_SILL_RATIO = 0.43;
+/**
+ * 窗台距墙脚的比例：config 未规定窗位，取一个能看见窗、又不挡门的高度。
+ * 0.43 会把窗顶顶到 1.25m，几乎与檐口（1.26m）齐平 —— 檐下椽头在真实
+ * 营地相机下正好斜切过窗顶，暖光窗上会横着一条黑带。降到 0.33 让窗台落在
+ * 第 2 道原木层线上（0.5m），窗顶 1.0m 与椽头拉开净空。
+ */
+const WINDOW_SILL_RATIO = 0.33;
 
 /** 窗离墙面的贴边距离（m）：config 未规定窗位，窗扇离墙角留一点余量。 */
 const WINDOW_EDGE_MARGIN = 0.25;
@@ -92,6 +97,62 @@ const WINDOW_LIGHT_DISTANCE = 4.5;
 
 /** 原木端头之间留的接缝（m）：让层与层的错缝在画面上读得出来。 */
 const LOG_JOINT_GAP = 0.012;
+
+/**
+ * 门窗面板相对原木墙最前表面的凸出量（m）。
+ *
+ * 正面墙是排圆柱原木：轴心在墙心线 frontX，圆柱最前表面在
+ * frontX - logDiameter * 0.5。洞口边那圈被切开的圆柱端面（斜切边）会横在
+ * 玻璃前面 —— 暖光窗上那道黑色斜条就是它们，不是 Z-fighting。
+ *
+ * 所以门窗面板只能**再往前站一点**，让整圈切面落到面板背面之后。
+ */
+const PANEL_PROUD = 0.006;
+
+/** 门板 / 玻璃的厚度（m）。 */
+const PANEL_THICKNESS = 0.05;
+
+/**
+ * 洞口相对门板 / 玻璃多出的一圈（m）。
+ *
+ * 洞口是按**矩形**挖的，而墙面是排圆柱原木：洞口边那圈被切开的圆柱端面
+ * （斜切边）会横在玻璃前面 —— 暖光窗上那道黑色斜条就是它们。
+ *
+ * 所以洞口必须比玻璃大一圈，让端面整体落到玻璃后面。
+ */
+const CUT_MARGIN = 0.02;
+
+/**
+ * 套框（外凸的一圈厚边框）盖住面板边缘的宽度（m）。
+ *
+ * 套框内沿必须压住面板边缘一点：齐平就是两个面共面，Z-fighting 会让边框闪成斜条。
+ */
+const FLANGE_OVERLAP = 0.006;
+
+/** 套框在面板之外多出的宽度（m）：盖住洞口边缘。 */
+const FLANGE_BAND = 0.05;
+
+/** 套框的厚度（m）：外凸在面板前面。 */
+const FLANGE_DEPTH = 0.024;
+
+/**
+ * 套框背面探进面板的深度（m）。
+ *
+ * 套框背面与面板正面不能共面：共面就是 Z-fighting。探进去一点，
+ * 两个实体互相交叠，既不共面也没有缝。
+ */
+const FLANGE_BACK_OVERLAP = 0.004;
+
+/** 窗棂（竖梃）的宽度（m）。 */
+const MULLION_WIDTH = 0.05;
+
+/**
+ * 窗棂探进玻璃的深度（m）。
+ *
+ * 窗棂贴在玻璃前面时若与玻璃正面共面，Z-fighting 会让竖梃闪成斜条；
+ * 探进去一点就是两个实体交叠。
+ */
+const MULLION_OVERLAP = 0.01;
 
 /** 可释放的资源（几何体与材质）。 */
 type Disposable = { dispose(): void };
@@ -118,6 +179,12 @@ export function createCabinStructure(options?: {
   readonly initialStage?: number;
   /** 地面基准高度（m），缺省 0。 */
   readonly groundY?: number;
+  /**
+   * 树皮 PBR 四通道（可选）。
+   *
+   * 缺省时三阶建筑的原木是纯色塑料圆柱；接上之后才有纤维沟槽与纵向裂缝。
+   */
+  readonly barkMaps?: PbrTextureSet;
 }): CabinStructure {
   const groundY = options?.groundY ?? 0;
 
@@ -126,9 +193,9 @@ export function createCabinStructure(options?: {
 
   const disposables: Disposable[] = [];
 
-  const windbreak = buildWindbreak(disposables);
-  const shelter = buildShelter(disposables);
-  const cabin = buildCabin(disposables);
+  const windbreak = buildWindbreak(disposables, options?.barkMaps);
+  const shelter = buildShelter(disposables, options?.barkMaps);
+  const cabin = buildCabin(disposables, options?.barkMaps);
 
   const states: StageState[] = [
     createStageState(windbreak),
@@ -259,6 +326,25 @@ function clampStage(stage: number): number {
 /* -------------------------------------------------------------------------- */
 
 /**
+ * 把树皮 PBR 四通道挂到材质上。
+ *
+ * 三处约定：
+ * - `aoMap.channel = 0`：three 的 aoMap 默认走 uv1，显式压回 uv0；
+ * - `normalScale`：原木表面只要**轻轻**起伏，法线调太狠会在夜景里变成噪点；
+ * - 不改 `color`：材质基色仍是 config 里的木色，贴图只负责叠加细节。
+ */
+function applyBarkMaps(material: MeshStandardMaterial, barkMaps?: PbrTextureSet): void {
+  if (!barkMaps) return;
+  material.map = barkMaps.albedo;
+  material.normalMap = barkMaps.normalMap;
+  material.roughnessMap = barkMaps.roughnessMap;
+  material.aoMap = barkMaps.aoMap;
+  material.aoMapIntensity = 0.85;
+  material.aoMap.channel = 0;
+  material.normalScale.set(0.55, 0.55);
+}
+
+/**
  * 把阶段子组摆到火塘外侧。
  *
  * 约定：局部 +X 指向「背离火塘」的方向，局部 -X 即朝向火塘——
@@ -284,7 +370,7 @@ function placeStage(
  * `courses` 层 × `logsPerCourse` 根交错叠放；`postCount` 根立柱撑住骨架，
  * 立柱顶端高过原木墙，露出的柱头就是「墙还没砌完」的中间态。
  */
-function buildWindbreak(disposables: Disposable[]): Group {
+function buildWindbreak(disposables: Disposable[], barkMaps?: PbrTextureSet): Group {
   const cfg = CAMP_STRUCTURE.windbreak;
   const group = new Group();
   group.name = STAGE_GROUP_NAMES.windbreak;
@@ -302,6 +388,8 @@ function buildWindbreak(disposables: Disposable[]): Group {
     metalness: 0,
   });
   disposables.push(woodMaterial, postMaterial);
+  applyBarkMaps(woodMaterial, barkMaps);
+  applyBarkMaps(postMaterial, barkMaps);
 
   // 单位长度的圆柱原木：所有原木共用同一份几何体，靠 scale.y 调整长度。
   const logGeometry = new CylinderGeometry(
@@ -376,7 +464,7 @@ function buildWindbreak(disposables: Disposable[]): Group {
  * （板条宽 × 板条数 = 棚顶宽度）；`postCount` 根立柱分高低两排，
  * 低的一侧朝向火塘，檐口因此明显低于另一侧；檐口一侧的坡面上覆一层薄雪。
  */
-function buildShelter(disposables: Disposable[]): Group {
+function buildShelter(disposables: Disposable[], barkMaps?: PbrTextureSet): Group {
   const cfg = CAMP_STRUCTURE.shelter;
   const group = new Group();
   group.name = STAGE_GROUP_NAMES.shelter;
@@ -398,6 +486,8 @@ function buildShelter(disposables: Disposable[]): Group {
     metalness: 0,
   });
   disposables.push(plankMaterial, postMaterial, snowMaterial);
+  applyBarkMaps(plankMaterial, barkMaps);
+  applyBarkMaps(postMaterial, barkMaps);
 
   const slopeRad = (cfg.slopeDeg * Math.PI) / 180;
   const tanSlope = Math.tan(slopeRad);
@@ -519,7 +609,7 @@ interface WallPlan {
  * （emissive 材质 + 各挂一盏 PointLight），以及深色双坡屋顶（`roofHeight` /
  * `roofOverhang`）。门窗洞口是把原木层「切开」得到的，所以门窗是真的洞。
  */
-function buildCabin(disposables: Disposable[]): Group {
+function buildCabin(disposables: Disposable[], barkMaps?: PbrTextureSet): Group {
   const cfg = CAMP_STRUCTURE.cabin;
   const group = new Group();
   group.name = STAGE_GROUP_NAMES.cabin;
@@ -559,6 +649,11 @@ function buildCabin(disposables: Disposable[]): Group {
     metalness: 0,
   });
   disposables.push(logMaterial, doorMaterial, trimMaterial, roofMaterial, snowMaterial, glassMaterial);
+  // 原木墙、门、门套、屋面板条都复用树皮 PBR；玻璃与雪面不贴。
+  applyBarkMaps(logMaterial, barkMaps);
+  applyBarkMaps(doorMaterial, barkMaps);
+  applyBarkMaps(trimMaterial, barkMaps);
+  applyBarkMaps(roofMaterial, barkMaps);
 
   // 原木层高：墙高按层数均分，最后一层顶正好等于 wallHeight。
   const courseSpacing = cfg.wallHeight / cfg.courseCount;
@@ -569,19 +664,30 @@ function buildCabin(disposables: Disposable[]): Group {
   const frontX = -halfDepth;
   const windowCenter = halfWidth - cfg.windowWidth * 0.5 - WINDOW_EDGE_MARGIN;
   const windowSill = courseSpacing * Math.round(cfg.wallHeight * WINDOW_SILL_RATIO / courseSpacing);
+  // 洞口必须比玻璃 / 门板**大一圈**（CUT_MARGIN）：
+  // 洞口是按「矩形」挖的，而墙面是排圆柱原木 —— 洞口边那圈被切开的圆柱端面
+  // （斜切边）会横在玻璃前面，暖光窗上那道黑色斜条就是它们。
+  // 洞口大一圈，这圈端面就整体落到面板后面去了。
+  const windowGap = CUT_MARGIN;
+  const doorGap = CUT_MARGIN;
   const frontOpenings: readonly Opening[] = [
-    { u0: -cfg.doorWidth * 0.5, u1: cfg.doorWidth * 0.5, y0: 0, y1: cfg.doorHeight },
     {
-      u0: windowCenter - cfg.windowWidth * 0.5,
-      u1: windowCenter + cfg.windowWidth * 0.5,
-      y0: windowSill,
-      y1: windowSill + cfg.windowHeight,
+      u0: -cfg.doorWidth * 0.5 - doorGap,
+      u1: cfg.doorWidth * 0.5 + doorGap,
+      y0: 0,
+      y1: cfg.doorHeight + doorGap,
     },
     {
-      u0: -windowCenter - cfg.windowWidth * 0.5,
-      u1: -windowCenter + cfg.windowWidth * 0.5,
-      y0: windowSill,
-      y1: windowSill + cfg.windowHeight,
+      u0: windowCenter - cfg.windowWidth * 0.5 - windowGap,
+      u1: windowCenter + cfg.windowWidth * 0.5 + windowGap,
+      y0: windowSill - windowGap,
+      y1: windowSill + cfg.windowHeight + windowGap,
+    },
+    {
+      u0: -windowCenter - cfg.windowWidth * 0.5 - windowGap,
+      u1: -windowCenter + cfg.windowWidth * 0.5 + windowGap,
+      y0: windowSill - windowGap,
+      y1: windowSill + cfg.windowHeight + windowGap,
     },
   ];
 
@@ -609,43 +715,56 @@ function buildCabin(disposables: Disposable[]): Group {
   }
 
   /* --- 门 --------------------------------------------------------------- */
-  const doorThickness = cfg.logDiameter * 0.34;
+  // 门板与玻璃的**正面**站在原木墙最前面（frontX - logDiameter * 0.5）再往前一点：
+  // 洞口边被切开的圆柱端面（斜切边）整体落在门板背面之后，不会横穿门板。
+  const panelFaceX = frontX - cfg.logDiameter * 0.5 - PANEL_PROUD;
+  // 面板中心：面板从面板正面向墙里延伸 PANEL_THICKNESS。
+  const panelCenterX = panelFaceX + PANEL_THICKNESS * 0.5;
+
   const door = new Mesh(
-    new BoxGeometry(doorThickness, cfg.doorHeight, cfg.doorWidth),
+    new BoxGeometry(PANEL_THICKNESS, cfg.doorHeight, cfg.doorWidth),
     doorMaterial,
   );
   door.name = 'cabin-cabin-door';
-  door.position.set(frontX, cfg.doorHeight * 0.5, 0);
+  door.position.set(panelCenterX, cfg.doorHeight * 0.5, 0);
   door.castShadow = true;
   door.receiveShadow = true;
   group.add(door);
   disposables.push(door.geometry);
 
-  // 门套：两根门框 + 一根门楣，把切口压住。
-  const trimDepth = cfg.logDiameter * 0.55;
-  const trimWidth = 0.07;
-  const trimX = frontX - cfg.logDiameter * 0.5 + trimDepth * 0.3;
+  // 门套：两根门框 + 一根门楣。
+  //
+  // 分两层做，这是黑斜条问题的正解：
+  // 1) **外凸套框**（FLANGE）：浮在墙前面一圈，压住门板边缘与洞口切边，
+  //    内沿探进门板一点（FLANGE_BACK_OVERLAP），不与门板共面；
+  // 2) 套框只做一圈，不往墙里插 —— 插进圆柱原木的斜切面就是斜条本身。
+  const flangeFaceX = panelFaceX - FLANGE_BACK_OVERLAP;
+  const flangeCenterX = flangeFaceX - FLANGE_DEPTH * 0.5;
   for (const side of [-1, 1] as const) {
     const jamb = new Mesh(
-      new BoxGeometry(trimDepth, cfg.doorHeight, trimWidth),
+      new BoxGeometry(FLANGE_DEPTH, cfg.doorHeight + FLANGE_BAND * 2, FLANGE_BAND),
       trimMaterial,
     );
     jamb.name = `cabin-cabin-door-jamb-${side > 0 ? 'right' : 'left'}`;
     jamb.position.set(
-      trimX,
+      flangeCenterX,
       cfg.doorHeight * 0.5,
-      side * (cfg.doorWidth * 0.5 + trimWidth * 0.5),
+      side * (cfg.doorWidth * 0.5 + FLANGE_OVERLAP - FLANGE_BAND * 0.5),
     );
     jamb.castShadow = true;
     group.add(jamb);
     disposables.push(jamb.geometry);
   }
   const lintel = new Mesh(
-    new BoxGeometry(trimDepth, trimWidth, cfg.doorWidth + trimWidth * 2),
+    new BoxGeometry(FLANGE_DEPTH, FLANGE_BAND, cfg.doorWidth + FLANGE_BAND * 2),
     trimMaterial,
   );
   lintel.name = 'cabin-cabin-door-lintel';
-  lintel.position.set(trimX, cfg.doorHeight + trimWidth * 0.5, 0);
+  lintel.position.set(
+    flangeCenterX,
+    cfg.doorHeight + FLANGE_OVERLAP - FLANGE_BAND * 0.5,
+    0,
+  );
   lintel.castShadow = true;
   group.add(lintel);
   disposables.push(lintel.geometry);
@@ -656,25 +775,26 @@ function buildCabin(disposables: Disposable[]): Group {
     const windowCenterY = windowSill + cfg.windowHeight * 0.5;
 
     const glass = new Mesh(
-      new BoxGeometry(doorThickness, cfg.windowHeight, cfg.windowWidth),
+      new BoxGeometry(PANEL_THICKNESS, cfg.windowHeight, cfg.windowWidth),
       glassMaterial,
     );
     glass.name = `cabin-cabin-window-${side > 0 ? 'right' : 'left'}`;
-    glass.position.set(frontX, windowCenterY, z);
+    // 玻璃正面与门板同一平面：整圈洞口切边都落在玻璃背面之后。
+    glass.position.set(panelCenterX, windowCenterY, z);
     group.add(glass);
     disposables.push(glass.geometry);
 
-    // 窗套：四边压住洞口。
+    // 窗套：四边外凸在玻璃前面，内沿压住玻璃边缘一点（不是共面）。
     for (const edge of [-1, 1] as const) {
       const vertical = new Mesh(
-        new BoxGeometry(trimDepth, cfg.windowHeight + trimWidth * 2, trimWidth),
+        new BoxGeometry(FLANGE_DEPTH, cfg.windowHeight + FLANGE_BAND * 2, FLANGE_BAND),
         trimMaterial,
       );
       vertical.name = `cabin-cabin-window-jamb-${side > 0 ? 'right' : 'left'}-${edge > 0 ? 'right' : 'left'}`;
       vertical.position.set(
-        trimX,
+        flangeCenterX,
         windowCenterY,
-        z + edge * (cfg.windowWidth * 0.5 + trimWidth * 0.5),
+        z + edge * (cfg.windowWidth * 0.5 + FLANGE_OVERLAP - FLANGE_BAND * 0.5),
       );
       vertical.castShadow = true;
       group.add(vertical);
@@ -682,13 +802,13 @@ function buildCabin(disposables: Disposable[]): Group {
     }
     for (const edge of [-1, 1] as const) {
       const horizontal = new Mesh(
-        new BoxGeometry(trimDepth, trimWidth, cfg.windowWidth + trimWidth * 2),
+        new BoxGeometry(FLANGE_DEPTH, FLANGE_BAND, cfg.windowWidth + FLANGE_BAND * 2),
         trimMaterial,
       );
       horizontal.name = `cabin-cabin-window-sill-${side > 0 ? 'right' : 'left'}-${edge > 0 ? 'top' : 'bottom'}`;
       horizontal.position.set(
-        trimX,
-        windowCenterY + edge * (cfg.windowHeight * 0.5 + trimWidth * 0.5),
+        flangeCenterX,
+        windowCenterY + edge * (cfg.windowHeight * 0.5 + FLANGE_OVERLAP - FLANGE_BAND * 0.5),
         z,
       );
       horizontal.castShadow = true;
@@ -697,12 +817,14 @@ function buildCabin(disposables: Disposable[]): Group {
     }
 
     // 窗棂：一根竖梃，把窗户分成两格。
+    // 竖梃浮在玻璃前面并探进玻璃一点（MULLION_OVERLAP），
+    // 不与玻璃共面 —— 共面就是 Z-fighting，竖梃会闪成斜条。
     const mullion = new Mesh(
-      new BoxGeometry(trimDepth * 0.8, cfg.windowHeight, 0.05),
+      new BoxGeometry(MULLION_OVERLAP + 0.01, cfg.windowHeight, MULLION_WIDTH),
       trimMaterial,
     );
     mullion.name = `cabin-cabin-window-mullion-${side > 0 ? 'right' : 'left'}`;
-    mullion.position.set(trimX, windowCenterY, z);
+    mullion.position.set(panelFaceX + MULLION_OVERLAP * 0.5, windowCenterY, z);
     group.add(mullion);
     disposables.push(mullion.geometry);
 
@@ -715,7 +837,7 @@ function buildCabin(disposables: Disposable[]): Group {
     );
     light.name = `cabin-cabin-window-light-${side > 0 ? 'right' : 'left'}`;
     light.position.set(
-      frontX - cfg.logDiameter * 0.5 - 0.22,
+      panelFaceX - 0.22,
       windowCenterY,
       z,
     );
@@ -811,12 +933,17 @@ function buildCabin(disposables: Disposable[]): Group {
   for (let index = 0; index < cfg.rafterCount; index += 1) {
     const ratio = Number(cfg.rafterCount) === 1 ? 0.5 : index / rafterDivisor;
     const z = -rafterSpan * 0.5 + rafterSpan * ratio;
-    const along = (cfg.rafterExpose - (cfg.rafterExpose + RAFTER_TAIL_LENGTH) * 0.5);
+    // 沿坡向的位置：椽头是「尾部长度藏在屋面板下、露出长度挑出檐口」的构件。
+    //   沿坡向坐标 0 = 檐口线，负 = 朝火塘一侧挑出，正 = 伸进屋面底下。
+    //   所以中心点应该落在 (尾部 - 露出) / 2 上：尾部长 0.34m 藏在板下，
+    //   露头 0.12m 挑出檐口。写成负号会让整排椽头朝火塘多挑出 0.34m，
+    //   正好斜切在窗户前面 —— 暖光窗上的黑色斜条就是它们。
+    const along = (RAFTER_TAIL_LENGTH - cfg.rafterExpose) * 0.5;
     const rafter = new Mesh(rafterGeometry, trimMaterial);
     rafter.name = `cabin-cabin-rafter-${index}`;
     rafter.position.set(
-      frontEaveX + frontSlopeX * along - frontNormalX * (ROOF_THICKNESS * 0.5 + cfg.rafterSize * 0.5),
-      frontEaveY + frontSlopeY * along - frontNormalY * (ROOF_THICKNESS * 0.5 + cfg.rafterSize * 0.5),
+      frontEaveX + frontSlopeX * along - frontNormalX * (cfg.rafterSize * 0.5),
+      frontEaveY + frontSlopeY * along - frontNormalY * (cfg.rafterSize * 0.5),
       z,
     );
     rafter.rotation.z = pitch;

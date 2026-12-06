@@ -95,6 +95,8 @@ export function isFoxPresent(state: CampState): boolean {
  *
  * 「添柴」要求柴垛里有柴；「存入建材库」同理（建材库只收柴垛里的柴）；
  * 「建造」要求建材数够下一阶；「煮茶 / 烤红薯」要求火势过 45% 且没在煮。
+ *
+ * 「去劈柴」永远可点：它是营地的产出入口，任何时候都不该被锁死。
  */
 export function buildCampHudButtons(state: CampState): CampHudButton[] {
   const stage = nextCabinStage(state);
@@ -103,6 +105,7 @@ export function buildCampHudButtons(state: CampState): CampHudButton[] {
   const brewReady = state.fireRatio >= CAMP_LIFE.brewFireThreshold;
 
   const labels: Record<string, string> = {
+    goChopping: '去劈柴',
     addFuel: `添柴 ${formatFuelExtension(state)}`,
     storeTimber: '存入建材',
     buildCabin: cost === null ? '已建成' : `建造 ${cost}`,
@@ -113,6 +116,7 @@ export function buildCampHudButtons(state: CampState): CampHudButton[] {
   };
 
   const enabled: Record<string, boolean> = {
+    goChopping: true,
     addFuel: state.woodStack > 0 && state.fireRatio < 1,
     storeTimber: state.woodStack > 0,
     buildCabin: stage !== null && canBuildNextStage(state),
@@ -123,6 +127,7 @@ export function buildCampHudButtons(state: CampState): CampHudButton[] {
   };
 
   return [
+    { action: 'goChopping', rect: { x: 0, y: 0, width: 0, height: 0 }, label: labels['goChopping'] ?? '去劈柴', enabled: enabled['goChopping'] ?? false, accent: 'warm' },
     { action: 'addFuel', rect: { x: 0, y: 0, width: 0, height: 0 }, label: labels['addFuel'] ?? '添柴', enabled: enabled['addFuel'] ?? false, accent: 'warm' },
     { action: 'storeTimber', rect: { x: 0, y: 0, width: 0, height: 0 }, label: labels['storeTimber'] ?? '存入建材', enabled: enabled['storeTimber'] ?? false, accent: 'calm' },
     { action: 'buildCabin', rect: { x: 0, y: 0, width: 0, height: 0 }, label: labels['buildCabin'] ?? '建造', enabled: enabled['buildCabin'] ?? false, accent: 'calm' },

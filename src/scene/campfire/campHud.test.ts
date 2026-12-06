@@ -390,9 +390,9 @@ describe('computeCampHudLayout', () => {
           layout.buttons.map((button) => button.action),
           [...CAMP_HUD_BUTTON_ACTIONS],
         );
-        const addFuel = buttonAt(layout, 0);
-        assert.equal(addFuel.action, 'addFuel');
-        assert.equal(addFuel.accent, 'warm', '添柴是唯一暖色强调');
+        const goChopping = buttonAt(layout, 0);
+        assert.equal(goChopping.action, 'goChopping', '主入口「去劈柴」排在最左');
+        assert.equal(goChopping.accent, 'warm', '「去劈柴」是主入口，必须暖色强调');
       });
     });
   }
@@ -406,6 +406,38 @@ describe('computeCampHudLayout', () => {
     assert.ok(largeSlot > smallSlot, '430 宽的槽位应比 375 宽更宽');
     const lastSmall = buttonAt(small, small.buttons.length - 1).rect;
     assert.ok(lastSmall.x + lastSmall.width <= 375);
+  });
+
+  it('「去劈柴」占两格宽，且整行正好排满内容列', () => {
+    const layout = computeCampHudLayout({ width: 375, height: 667 });
+    const primary = buttonAt(layout, 0);
+    assert.equal(primary.action, 'goChopping');
+    const second = buttonAt(layout, 1);
+    assert.ok(
+      primary.rect.width > second.rect.width * 1.5,
+      `主入口应明显更宽：${primary.rect.width} vs ${second.rect.width}`,
+    );
+    const last = buttonAt(layout, layout.buttons.length - 1).rect;
+    const contentWidth = Math.min(375, 430);
+    const scale = 375 / 430;
+    const pad = 12 * scale;
+    assert.ok(
+      Math.abs(last.x + last.width - (contentWidth - pad)) < 0.5,
+      `按钮行应排满内容列，右缘 ${last.x + last.width} 期望 ${contentWidth - pad}`,
+    );
+  });
+
+  it('宽屏下火势面板贴视口右上角（不悬在画面中上）', () => {
+    const layout = computeCampHudLayout({ width: 1440, height: 810, safeTop: 24 });
+    const panel = layout.firePanel;
+    const scale = Math.min(Math.max(1, 1440), 430) / 430;
+    const pad = 12 * scale;
+    assert.ok(panel.x > 1440 * 0.8, `面板应贴右侧，x=${panel.x}`);
+    assert.ok(
+      Math.abs(panel.x + panel.width - (1440 - pad)) < 0.5,
+      `面板右缘应距视口右边 ${pad}px，实际 ${1440 - (panel.x + panel.width)}`,
+    );
+    assert.ok(panel.y >= layout.safeTop, '面板应在安全区之下');
   });
 });
 
@@ -450,8 +482,9 @@ describe('hitCampHudAction', () => {
     const merged = mergeCampHudButtons(layout, [
       makeButton('addFuel', { label: '添柴 +32s', enabled: true, accent: 'warm' }),
     ]);
-    const before = buttonAt(layout, 0);
-    const after = buttonAt(merged, 0);
+    const index = CAMP_HUD_BUTTON_ACTIONS.indexOf('addFuel');
+    const before = buttonAt(layout, index);
+    const after = buttonAt(merged, index);
     assert.deepEqual(after.rect, before.rect);
     assert.equal(after.label, '添柴 +32s');
   });

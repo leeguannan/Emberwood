@@ -444,6 +444,13 @@ export interface CampfireSceneOptions {
   readonly campState?: Partial<CampState>;
   /** 是否显示 HUD（无 DOM 环境下自动跳过）。 */
   readonly enableHud?: boolean;
+  /**
+   * 「去劈柴」按钮回调：营地页把玩家送进劈柴场景。
+   *
+   * 场景本身**不**负责换场景——劈柴页与营地页的切换由宿主（游戏壳层）决定，
+   * 这里只抛事件，与 `ChoppingSceneOptions.onReturnToCamp` 对称。
+   */
+  readonly onGoChopping?: () => void;
   /** HUD 顶部安全区高度（刘海 / 胶囊，CSS 像素）。 */
   readonly safeTop?: number;
   /**

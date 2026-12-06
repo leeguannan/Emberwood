@@ -176,6 +176,13 @@ describe('按钮可用态', () => {
   it('禅意开关始终可用', () => {
     assert.equal(actionOf(makeState(), 'toggleZen').enabled, true);
   });
+
+  it('「去劈柴」永远可点：它是营地的产出入口', () => {
+    const empty = makeState({ woodStack: 0, fireRatio: 0.05, timber: 0 });
+    const button = actionOf(empty, 'goChopping');
+    assert.equal(button.enabled, true, '没柴、火弱、没建材时也必须能去劈柴');
+    assert.equal(button.label, '去劈柴');
+  });
 });
 
 describe('HUD 模型', () => {

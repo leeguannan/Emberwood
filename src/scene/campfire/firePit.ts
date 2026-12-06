@@ -207,34 +207,34 @@ export function createCampfirePit(options: {
     const stone = buildGraniteStone(index);
     const stoneMesh = new Mesh(stone.geometry, graniteMaterial);
     stoneMesh.name = `campfire-stone-${index}`;
-    stoneMesh.position.set(
-      Math.cos(angle) * distance,
-      CAMPFIRE.stoneHeight * 0.42,
-      Math.sin(angle) * distance,
-    );
-    stoneMesh.rotation.y = randomUnit(index * 31.7) * Math.PI * 2;
-    stoneMesh.scale.set(CAMPFIRE.stoneRadius, CAMPFIRE.stoneHeight, CAMPFIRE.stoneRadius);
-    stoneMesh.castShadow = true;
+    // 每块石头的宽高与朝向都做自然随机起伏：一圈完全一样的规整石头
+    // 会读成「围栏」，而不是天然散落的火塘围石。
+    const widthScale = 1 + (randomUnit(index * 61.3 + 4.7) - 0.5) * CAMPFIRE.stoneWidthJitter;
+    const heightScale = 1 + (randomUnit(index * 67.9 + 8.1) - 0.5) * CAMPFIRE.stoneHeightJitter;
+    const tiltX = (randomUnit(index * 71.3 + 2.3) - 0.5) * 0.26;
+    const tiltZ = (randomUnit(index * 73.1 + 6.7) - 0.5) * 0.26;
+    const yaw = randomUnit(index * 31.7) * Math.PI * 2;
+    const radiusX = CAMPFIRE.stoneRadius * widthScale;
+    const radiusZ = CAMPFIRE.stoneRadius * (2 - widthScale);
+    const halfHeight = CAMPFIRE.stoneHeight * heightScale;
+    // 半埋进雪面：几何底面落在雪面下 stoneSinkDepth，石头是「坐」在雪里的。
+    const stoneY = halfHeight * 0.42 - CAMPFIRE.stoneSinkDepth;
+    stoneMesh.position.set(Math.cos(angle) * distance, stoneY, Math.sin(angle) * distance);
+    stoneMesh.rotation.set(tiltX, yaw, tiltZ);
+    stoneMesh.scale.set(radiusX, halfHeight, radiusZ);
+    // 围石不投影：它围在火心正中间，一旦投影就会在雪地上射出 12 条笔直黑辐条。
     stoneMesh.receiveShadow = true;
     group.add(stoneMesh);
     disposables.push(stone.geometry);
 
-    // 雪帽：覆盖在石块顶部的浅碟状壳。
+    // 雪帽：贴合石顶轮廓的薄雪壳，宽度略小于石身（不能宽成蘑菇帽）。
     const cap = buildSnowCap(index);
     const capMesh = new Mesh(cap.geometry, snowMaterial);
     capMesh.name = `campfire-stone-cap-${index}`;
-    capMesh.position.set(
-      Math.cos(angle) * distance,
-      CAMPFIRE.stoneHeight * 0.78,
-      Math.sin(angle) * distance,
-    );
-    capMesh.rotation.y = randomUnit(index * 37.3) * Math.PI * 2;
-    capMesh.scale.set(
-      CAMPFIRE.stoneRadius * 1.08,
-      CAMPFIRE.stoneHeight * 0.42,
-      CAMPFIRE.stoneRadius * 1.08,
-    );
-    capMesh.castShadow = true;
+    capMesh.position.set(Math.cos(angle) * distance, stoneY, Math.sin(angle) * distance);
+    capMesh.rotation.set(tiltX, yaw, tiltZ);
+    capMesh.scale.set(radiusX * 0.9, halfHeight * 0.62, radiusZ * 0.9);
+    capMesh.receiveShadow = true;
     group.add(capMesh);
     disposables.push(cap.geometry);
   }
@@ -331,11 +331,15 @@ export function createCampfirePit(options: {
   emberLight.position.set(0, 0.14, 0);
   light.name = 'campfire-fire-light';
   light.position.set(0, 0.52, 0);
-  light.castShadow = true;
-  light.shadow.mapSize.set(CAMPFIRE_LIGHT_SHADOW_SIZE, CAMPFIRE_LIGHT_SHADOW_SIZE);
-  light.shadow.camera.near = 0.08;
-  light.shadow.camera.far = 9;
-  light.shadow.bias = -0.0015;
+  // 火焰主光**不投阴影**。
+  //
+  // 点光源就坐在火塘正中央，围石与交叉木柴围着它一圈：任何一圈遮挡物
+  // 都会在雪地上投出一条笔直的黑色辐条，12 块围石就是 12 条硬辐条，
+  // 读起来像「雪地裂了」而不是「火在烧」。
+  //
+  // 方向感交给月光平行光（CampfireScene 的 moon，PCFSoftShadowMap），
+  // 火焰只负责「暖色衰减」，不负责「投影」。
+  light.castShadow = false;
   group.add(light);
   group.add(emberLight);
 
@@ -384,9 +388,6 @@ export function createCampfirePit(options: {
     },
   };
 }
-
-/** 点光源阴影贴图边长（独立常量，避免与场景级阴影设置耦合）。 */
-const CAMPFIRE_LIGHT_SHADOW_SIZE = 512;
 
 /**
  * 构建一块不规则花岗岩。

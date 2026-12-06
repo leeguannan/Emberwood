@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { InstancedMesh, Mesh, PointLight, Sprite } from 'three';
+import { Box3, InstancedMesh, Mesh, PointLight, Sprite, Vector3 } from 'three';
 
 import { CAMPFIRE } from '../config.ts';
 import { createCampfirePit } from './firePit.ts';
@@ -115,6 +115,106 @@ describe('createCampfirePit：火塘的六层视觉要素', () => {
     assert.ok(pit.light instanceof PointLight);
     assert.equal(pit.light.intensity, CAMPFIRE.fireLightIntensity);
     assert.equal(pit.light.distance, CAMPFIRE.fireLightDistance);
+    pit.dispose();
+    textures.dispose();
+  });
+
+  it('围石宽大于高、半埋进雪面，且宽高与朝向各不相同', () => {
+    const textures = makeTextures();
+    const pit = createCampfirePit({ textures });
+    const stones = pit.group.children.filter((child) =>
+      child.name.startsWith('campfire-stone-') && !child.name.includes('-cap-'),
+    ) as Mesh[];
+    assert.equal(stones.length, CAMPFIRE.stoneCount);
+
+    const widths: number[] = [];
+    const heights: number[] = [];
+    for (const stone of stones) {
+      const box = new Box3().setFromObject(stone);
+      const size = new Vector3();
+      box.getSize(size);
+      widths.push(Math.max(size.x, size.z));
+      heights.push(size.y);
+      // 宽必须明显大于高：之前围石是「蘑菇立柱」（宽 0.38m、高 0.88m），
+      // 读起来像一圈栅栏柱而不是天然散落的石头。
+      assert.ok(
+        Math.max(size.x, size.z) > size.y * 1.5,
+        `围石 ${stone.name} 应宽大于高：宽 ${Math.max(size.x, size.z).toFixed(3)} 高 ${size.y.toFixed(3)}`,
+      );
+      // 半埋：底面必须低于雪面。
+      assert.ok(box.min.y < 0, `围石 ${stone.name} 应半埋进雪面，minY=${box.min.y}`);
+    }
+    // 宽高起伏：不能每块都一样，否则读成规整的围栏。
+    assert.ok(
+      Math.max(...widths) - Math.min(...widths) > 0.1,
+      '围石宽度应有自然起伏',
+    );
+    assert.ok(
+      Math.max(...heights) - Math.min(...heights) > 0.05,
+      '围石高度应有自然起伏',
+    );
+    pit.dispose();
+    textures.dispose();
+  });
+
+  it('雪帽是贴合石顶的薄壳，宽度小于石身（不是蘑菇帽）', () => {
+    const textures = makeTextures();
+    const pit = createCampfirePit({ textures });
+    const stones = pit.group.children.filter(
+      (child) => child.name.startsWith('campfire-stone-') && !child.name.includes('-cap-'),
+    ) as Mesh[];
+    const caps = pit.group.children.filter((child) =>
+      child.name.startsWith('campfire-stone-cap-'),
+    ) as Mesh[];
+    assert.equal(caps.length, stones.length);
+
+    for (const [index, cap] of caps.entries()) {
+      const capBox = new Box3().setFromObject(cap);
+      const capSize = new Vector3();
+      capBox.getSize(capSize);
+      const stoneBox = new Box3().setFromObject(stones[index] as Mesh);
+      const stoneSize = new Vector3();
+      stoneBox.getSize(stoneSize);
+      assert.ok(
+        capSize.x < stoneSize.x && capSize.z < stoneSize.z,
+        `雪帽 ${cap.name} 必须比石身窄：${capSize.x.toFixed(3)} vs ${stoneSize.x.toFixed(3)}`,
+      );
+      assert.ok(
+        capSize.y < stoneSize.y,
+        `雪帽 ${cap.name} 应是薄壳：${capSize.y.toFixed(3)} vs ${stoneSize.y.toFixed(3)}`,
+      );
+    }
+    pit.dispose();
+    textures.dispose();
+  });
+
+  it('围石与雪帽都不投影：否则雪地上会出现 12 条笔直黑辐条', () => {
+    const textures = makeTextures();
+    const pit = createCampfirePit({ textures });
+    pit.group.traverse((node) => {
+      const mesh = node as Mesh;
+      if (!mesh.isMesh) return;
+      if (!mesh.name.startsWith('campfire-stone-')) return;
+      assert.equal(
+        mesh.castShadow,
+        false,
+        `${mesh.name} 不该投影：围石绕着火心一圈，投影会在雪地射出笔直黑辐条`,
+      );
+    });
+    pit.dispose();
+    textures.dispose();
+  });
+
+  it('火焰主光源不投影：点光源坐在火心中央，投影只会画出黑辐条', () => {
+    const textures = makeTextures();
+    const pit = createCampfirePit({ textures });
+    const light = pit.group.getObjectByName('campfire-fire-light') as PointLight;
+    assert.ok(light, '应有火焰主光源');
+    assert.equal(
+      light.castShadow,
+      false,
+      '火焰主光不投阴影，方向感交给月光平行光',
+    );
     pit.dispose();
     textures.dispose();
   });

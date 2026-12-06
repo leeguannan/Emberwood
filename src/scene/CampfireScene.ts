@@ -81,6 +81,8 @@ class CampfireSceneImpl implements CampfireScene {
   private readonly moon: THREE.DirectionalLight;
   private readonly hemi: THREE.HemisphereLight;
   private readonly audio: CampfireSceneOptions['audio'];
+  /** 「去劈柴」回调（宿主决定怎么换场景）。 */
+  private readonly onGoChopping: (() => void) | undefined;
   /** 营地玩法状态（与劈柴页共享同一实例）。 */
   private readonly campData: CampState;
   /** 营地状态只读桥（对外暴露给主画面 HUD 与劈柴页）。 */
@@ -234,7 +236,7 @@ class CampfireSceneImpl implements CampfireScene {
     /* --- 篝火视觉模块 ---------------------------------------------------- */
     this.textures = createCampfireTextures();
 
-    this.pit = createCampfirePit({ textures: this.textures });
+    this.pit = createCampfirePit({ textures: this.textures, barkMaps: this.textures.bark });
     this.scene.add(this.pit.group);
 
     this.flame = createCampfireFlame({ baseY: CAMPFIRE.pitDepth * 0.8 });
@@ -249,7 +251,7 @@ class CampfireSceneImpl implements CampfireScene {
     this.snowfield = createCampfireSnowfield({ textures: this.textures });
     this.scene.add(this.snowfield.group);
 
-    this.pile = createCampPile({});
+    this.pile = createCampPile({ barkMaps: this.textures.bark });
     this.scene.add(this.pile.group);
 
     /* --- 营地玩法状态 ---------------------------------------------------- */
@@ -260,11 +262,15 @@ class CampfireSceneImpl implements CampfireScene {
       Object.assign(this.campData, options.campState);
     }
     this.campBridge = toCampStateBridge(this.campData);
-    this.pile.setStoredCount(this.campData.woodStack);
+    // 初始化载入已有存柴：直接落地，不播落入动画（否则整垛木柴悬在半空）。
+    this.pile.setStoredCount(this.campData.woodStack, { immediate: true });
     this.lastStoredWood = this.campData.woodStack;
 
     /* --- 营地建筑与围炉生活 ---------------------------------------------- */
-    this.cabin = createCabinStructure({ initialStage: this.campData.cabinStage });
+    this.cabin = createCabinStructure({
+      initialStage: this.campData.cabinStage,
+      barkMaps: this.textures.bark,
+    });
     this.scene.add(this.cabin.group);
 
     this.hearth = createHearthRig({});
@@ -302,6 +308,7 @@ class CampfireSceneImpl implements CampfireScene {
 
     /* --- 音频接线 -------------------------------------------------------- */
     this.audio = options.audio;
+    this.onGoChopping = options.onGoChopping;
     if (this.audio) {
       try {
         this.audio.playBgm(DEFAULT_CAMPFIRE_BGM, { fadeMs: CAMPFIRE_BGM_FADE_MS });
@@ -412,6 +419,10 @@ class CampfireSceneImpl implements CampfireScene {
   /** 执行 HUD 按钮动作。 */
   private runHudAction(action: CampHudAction): boolean {
     switch (action) {
+      case 'goChopping':
+        // 去劈柴：营地页只抛事件，换场景由宿主决定。
+        this.onGoChopping?.();
+        return true;
       case 'addFuel':
         return this.campBridge.addFuel();
       case 'storeTimber':
