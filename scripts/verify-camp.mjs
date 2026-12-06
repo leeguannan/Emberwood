@@ -13,7 +13,7 @@
  *   4. 禅意无压模式：点「禅意」→ 熄灭判定关闭，倒计时变成「常燃」；
  *   5. 围炉烹煮：射线点到吊壶 → 开始煮茶；
  *   6. 雪狐轻抚：射线点到雪狐 → 轻抚并收到松脂/寒橡木；
- *   7. 劈柴页：顶部倒计时条 + 「添柴 +32s」按钮可用；
+ *   7. 劈柴页：顶部倒计时条 + 「带着木柴回篝火（+N 根）」按钮（劈柴页不再有添柴 / 分流）；
  *   8. 劈柴页：木料分流开关（木材→柴垛 / 木材→建材）可切换且不压住文字。
  *
  * 用法：node scripts/verify-camp.mjs
@@ -197,49 +197,67 @@ try {
     );
   }
 
-  /* 7. 劈柴页：顶部倒计时条 + 添柴按钮 ----------------------------------- */
+  /* 7. 劈柴页：顶部倒计时条 + 「带着木柴回篝火」按钮 --------------------- */
   const chopCanvas = document.createElement('canvas');
   container.appendChild(chopCanvas);
   const chopState = createCampState({ fireRatio: 0.6, woodStack: 4, timber: 0, cabinStage: 0 });
-  const chop = createChoppingScene({ canvas: chopCanvas, container, camp: chopState });
+  let returnedRoots = -1;
+  const chop = createChoppingScene({
+    canvas: chopCanvas,
+    container,
+    camp: chopState,
+    onReturnToCamp: (roots) => {
+      returnedRoots = roots;
+    },
+  });
   chop.update(1 / 60);
   const chopLayout = computeChoppingHudLayout({
     width: chopCanvas.clientWidth,
     height: chopCanvas.clientHeight,
     safeTop: 0,
   });
-  const chopBefore = chopState.fireRatio;
-  chop.handlePointerDown(chopLayout.addFuel.x + chopLayout.addFuel.width / 2, chopLayout.addFuel.y + chopLayout.addFuel.height / 2);
-  check(
-    '劈柴页：顶部「添柴 +32s」按钮可用',
-    chopState.fireRatio > chopBefore,
-    '火势 ' + chopBefore.toFixed(3) + ' → ' + chopState.fireRatio.toFixed(3),
+  chop.handlePointerDown(
+    chopLayout.returnButton.x + chopLayout.returnButton.width / 2,
+    chopLayout.returnButton.y + chopLayout.returnButton.height / 2,
   );
   check(
-    '劈柴页：倒计时条在画面内',
-    chopLayout.bar.y >= 0 && chopLayout.addFuel.y >= 0 && chopLayout.addFuel.x + chopLayout.addFuel.width <= chopCanvas.clientWidth + 1,
-    'bar.y=' + chopLayout.bar.y + ' addFuel=' + JSON.stringify(chopLayout.addFuel),
+    '劈柴页：「带着木柴回篝火」按钮触发回营回调',
+    returnedRoots >= 0,
+    '回营回调 roots=' + returnedRoots,
+  );
+  check(
+    '劈柴页：倒计时条与回营按钮都在画面内',
+    chopLayout.bar.y >= 0 &&
+      chopLayout.returnButton.y >= 0 &&
+      chopLayout.returnButton.x + chopLayout.returnButton.width <= chopCanvas.clientWidth + 1,
+    'bar.y=' + chopLayout.bar.y + ' returnButton=' + JSON.stringify(chopLayout.returnButton),
+  );
+  check(
+    '劈柴页：顶栏只剩倒计时与回营按钮（无添柴 / 无分流）',
+    chopLayout.addFuel === undefined && chopLayout.divert === undefined,
+    '顶栏字段=' + Object.keys(chopLayout).join(','),
+  );
+  check(
+    '劈柴页：倒计时文字不被回营按钮压住',
+    chopLayout.text.x + chopLayout.text.width <= chopLayout.returnButton.x + 0.5,
+    'text.width=' + chopLayout.text.width + ' returnButton.x=' + chopLayout.returnButton.x,
   );
 
-  /* 8. 劈柴页：木料分流开关 ---------------------------------------------- */
-  const divertBefore = chopState.divertToTimber;
-  chop.handlePointerDown(chopLayout.divert.x + chopLayout.divert.width / 2, chopLayout.divert.y + chopLayout.divert.height / 2);
+  /* 8. 营地页：木料分流开关（劈柴页专注劈柴，分流回到营地页） ----------- */
+  const divertBefore = state.divertToTimber;
+  const divertButton = clickButton('toggleDivert');
   check(
-    '劈柴页：木料分流开关可切换',
-    chopState.divertToTimber !== divertBefore,
-    'divertToTimber ' + divertBefore + ' → ' + chopState.divertToTimber,
+    '营地页：木料分流开关可切换',
+    state.divertToTimber !== divertBefore,
+    'divertToTimber ' + divertBefore + ' → ' + state.divertToTimber,
   );
   check(
-    '劈柴页：分流开关与添柴按钮不重叠且不出画布',
-    chopLayout.divert.x >= 0 &&
-      chopLayout.divert.x + chopLayout.divert.width <= chopLayout.addFuel.x + 0.5 &&
-      chopLayout.divert.x + chopLayout.divert.width <= chopCanvas.clientWidth + 1,
-    'divert=' + JSON.stringify(chopLayout.divert) + ' addFuel=' + JSON.stringify(chopLayout.addFuel),
-  );
-  check(
-    '劈柴页：倒计时文字不被分流开关压住',
-    chopLayout.text.x + chopLayout.text.width <= chopLayout.divert.x + 0.5,
-    'text.width=' + chopLayout.text.width + ' divert.x=' + chopLayout.divert.x,
+    '营地页：分流开关独立成格且不出画布',
+    divertButton !== null &&
+      divertButton.rect.x >= 0 &&
+      divertButton.rect.x + divertButton.rect.width <= width + 1 &&
+      divertButton.rect.width > 0,
+    'divertButton=' + JSON.stringify(divertButton && divertButton.rect),
   );
 } catch (error) {
   check('页面脚本执行', false, error && error.stack ? error.stack : String(error));

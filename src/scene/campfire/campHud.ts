@@ -83,7 +83,7 @@ export interface CampHudRect {
 
 export type CampHudAction =
   | 'addFuel' | 'storeTimber' | 'buildCabin' | 'brewTea' | 'brewPotato' | 'toggleZen'
-  | 'petFox' | 'toggleDivert';
+  | 'petFox' | 'toggleDivert' | 'returnToCamp';
 
 export interface CampHudButton {
   readonly action: CampHudAction;
@@ -134,15 +134,19 @@ export interface CampHudViewport {
   readonly safeTop?: number;
 }
 
-/** 劈柴页顶部的倒计时条布局（单独一套，适配劈柴场景的窄条形）。 */
+/**
+ * 劈柴页顶部的倒计时条布局（单独一套，适配劈柴场景的窄条形）。
+ *
+ * 劈柴页是「专注解压」页：顶栏只有**篝火余时进度条 + MM:SS 倒计时**
+ * 和一个**「带着木柴回篝火」**按钮。添柴与木材分流属于篝火营地页的日常操作，
+ * 放在这里会把玩家从「劈柴」这件事上拽走。
+ */
 export interface ChoppingHudLayout {
   readonly bar: CampHudRect;
   readonly text: CampHudRect;
-  /** 「添柴加火」按钮（与倒计时文字同一行的右侧）。 */
-  readonly addFuel: CampHudRect;
+  /** 「带着木柴回篝火（+N 根）」按钮（与倒计时文字同一行的右侧）。 */
+  readonly returnButton: CampHudRect;
   readonly safeTop: number;
-  /** 木料分流开关：决定新劈出来的柴进柴垛还是直接进建材库。 */
-  readonly divert: CampHudRect;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -250,6 +254,9 @@ export const CAMP_HUD_BUTTON_ACTIONS: readonly CampHudAction[] = [
   'brewTea',
   'brewPotato',
   'toggleZen',
+  // 木材分流（劈出来的柴进柴垛还是建材库）归篝火营地页管：
+  // 劈柴页要专注在「劈」这一件事上，顶栏只留倒计时与回营。
+  'toggleDivert',
 ];
 
 /** 各动作的默认文案（模型会用更具体的文案覆盖，例如「添柴 +32s」）。 */
@@ -261,7 +268,8 @@ const DEFAULT_BUTTON_LABELS: Record<CampHudAction, string> = {
   brewPotato: '烤红薯',
   toggleZen: '禅意',
   petFox: '轻抚雪狐',
-  toggleDivert: '木材→柴垛',
+  toggleDivert: '→柴垛',
+  returnToCamp: '带着木柴回篝火',
 };
 
 /* -------------------------------------------------------------------------- */
@@ -369,19 +377,20 @@ export function computeChoppingHudLayout(viewport: CampHudViewport): ChoppingHud
   const pad = PAD * scale;
 
   const barHeight = 6 * scale;
-  const textHeight = 14 * scale;
+  // 倒计时与回营按钮共用一条文字带（按钮要放得下「带着木柴回篝火（+N 根）」），
+  // 带高按按钮高度走，倒计时文字垂直居中画在带里。
+  const rowHeight = 26 * scale;
+  const textHeight = rowHeight;
   // 倒计时文字在上、进度条在下：文字的高度要从安全区里先扣掉，
   // 否则安全区为 0 时文字会被画到画布上沿之外（直接看不见）。
   const textTop = safeTop + 12 * scale;
   const barY = textTop + textHeight + 8 * scale;
 
-  // 添柴按钮：与倒计时文字同一行，靠右；文案短，按钮不用太宽。
-  const addFuelWidth = Math.max(64 * scale, contentWidth * 0.26);
-  const addFuelHeight = Math.max(20 * scale, textHeight);
-  const addFuelX = contentLeft + contentWidth - pad - addFuelWidth;
-  // 木料分流开关：添柴按钮左边一格，决定新劈出来的柴进柴垛还是直接进建材库。
-  const divertWidth = Math.max(52 * scale, contentWidth * 0.18);
-  const divertX = addFuelX - 6 * scale - divertWidth;
+  // 回营按钮：与倒计时文字同一行，靠右。文案带根数（「带着木柴回篝火（+3 根）」），
+  // 宽度按内容宽的四成半起步，留给文案也不挤。
+  const returnWidth = Math.max(130 * scale, contentWidth * 0.46);
+  const returnHeight = rowHeight;
+  const returnX = contentLeft + contentWidth - pad - returnWidth;
 
   return {
     bar: {
@@ -394,20 +403,14 @@ export function computeChoppingHudLayout(viewport: CampHudViewport): ChoppingHud
       x: contentLeft + pad,
       y: textTop,
       // 给右侧按钮让位，倒计时文案不与按钮重叠。
-      width: Math.max(1, divertX - (contentLeft + pad) - 6 * scale),
+      width: Math.max(1, returnX - (contentLeft + pad) - 8 * scale),
       height: textHeight,
     },
-    addFuel: {
-      x: addFuelX,
+    returnButton: {
+      x: returnX,
       y: textTop,
-      width: addFuelWidth,
-      height: addFuelHeight,
-    },
-    divert: {
-      x: divertX,
-      y: textTop,
-      width: divertWidth,
-      height: addFuelHeight,
+      width: returnWidth,
+      height: returnHeight,
     },
     safeTop,
   };
@@ -532,13 +535,10 @@ export function paintChoppingHud(
     readonly countdownText: string;
     readonly countdownUrgent: boolean;
     readonly ember: boolean;
-    readonly fuelExtensionText: string;
-    /** 添柴按钮是否可点（没有柴 / 火已满时置 false）。 */
-    readonly addFuelEnabled?: boolean;
-    /** 木料分流开关文案（缺省不画这个按钮）。 */
-    readonly divertLabel?: string;
-    /** 木料分流是否已切到「进建材库」。 */
-    readonly divertEnabled?: boolean;
+    /** 回营按钮文案（带成根数量，例如「带着木柴回篝火（+3 根）」）。 */
+    readonly returnLabel: string;
+    /** 回营按钮是否可点（已经在码垛 / 已收工时置 false）。 */
+    readonly returnEnabled?: boolean;
   },
 ): void {
   const scale = layout.bar.width / (BASE_WIDTH - PAD * 2);
@@ -562,58 +562,36 @@ export function paintChoppingHud(
     ctx.fillStyle = model.countdownUrgent ? CAMP_HUD_COLORS.urgent : CAMP_HUD_COLORS.cream;
     ctx.fillText(text, layout.text.x, layout.text.y + layout.text.height / 2, layout.text.width);
 
-    // 添柴按钮：单根延寿秒数写进按钮文案（「添柴 +32s」）。
-    const enabled = model.addFuelEnabled !== false;
-    const label =
-      model.fuelExtensionText.length > 0
-        ? `添柴 ${model.fuelExtensionText}`
-        : '添柴';
+    // 回营按钮：把劈好的柴带回篝火。劈柴页只有这一个可点动作。
     paintButton(
       ctx,
       {
-        action: 'addFuel',
-        rect: layout.addFuel,
-        label,
-        enabled,
+        action: 'returnToCamp',
+        rect: layout.returnButton,
+        label: model.returnLabel,
+        enabled: model.returnEnabled !== false,
         accent: 'warm',
       },
       scale,
     );
-
-    // 木料分流开关：左边一格，写清当前柴去哪儿。
-    if (model.divertLabel !== undefined && model.divertLabel.length > 0) {
-      paintButton(
-        ctx,
-        {
-          action: 'toggleDivert',
-          rect: layout.divert,
-          label: model.divertLabel,
-          enabled: true,
-          accent: model.divertEnabled === true ? 'warm' : 'calm',
-        },
-        scale,
-      );
-    }
   } finally {
     ctx.restore();
   }
 }
 
 /**
- * 劈柴页命中测试：点到「添柴加火」返回 `addFuel`，其余返回 null。
+ * 劈柴页命中测试：点到「带着木柴回篝火」返回 `returnToCamp`，其余返回 null。
  *
- * 禁用态（没柴可加 / 火已满）不命中——玩家点了没反应会以为卡住。
+ * 禁用态（已经在码垛 / 已收工）不命中——玩家点了没反应会以为卡住。
  */
 export function hitChoppingHudAction(
   layout: ChoppingHudLayout,
   x: number,
   y: number,
-  addFuelEnabled = true,
-  divertEnabled = true,
+  returnEnabled = true,
 ): CampHudAction | null {
-  if (divertEnabled && rectContains(layout.divert, x, y)) return 'toggleDivert';
-  if (!addFuelEnabled) return null;
-  return rectContains(layout.addFuel, x, y) ? 'addFuel' : null;
+  if (!returnEnabled) return null;
+  return rectContains(layout.returnButton, x, y) ? 'returnToCamp' : null;
 }
 
 /* -------------------------------------------------------------------------- */

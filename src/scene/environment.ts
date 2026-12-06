@@ -13,9 +13,11 @@
  */
 
 import {
+  BoxGeometry,
   BufferAttribute,
   BufferGeometry,
   CircleGeometry,
+  ConeGeometry,
   CylinderGeometry,
   DataTexture,
   DirectionalLight,
@@ -32,7 +34,6 @@ import {
   PMREMGenerator,
   Quaternion,
   RGBAFormat,
-  SphereGeometry,
   SpotLight,
   UnsignedByteType,
   Vector3,
@@ -63,25 +64,36 @@ const GROUND_FLAT_RADIUS = 1.2;
 const GROUND_FALL_OFF_RADIUS = 6.5;
 /** 森林环带随机种子（内部固定）。 */
 const FOREST_SEED = 0x2f6d19;
-/** 树木数量区间（棵）。 */
-const TREE_COUNT_MIN = 44;
-const TREE_COUNT_MAX = 64;
-/** 树木之间的最小间距（m），避免树干互相穿插。 */
-const TREE_MIN_GAP = 1.75;
-/** 树木分布的外沿系数（相对 `forestOuterRadius`）：树集中在近中景，外圈留给林墙。 */
-const TREE_OUTER_FACTOR = 0.86;
-/** 林下灌木数量（个）：用于把背景补成密林而不是稀疏杆子。 */
-const UNDERSTORY_COUNT = 58;
 /**
- * 远景林墙：位于森林外沿的一圈高大树冠团块。
+ * 树木数量区间（棵）。
+ *
+ * 空地收窄到 5.4m 之后，林带环带面积随之缩小，
+ * 树量必须同步上调，否则林缘会稀疏成几根孤杆。
+ */
+const TREE_COUNT_MIN = 150;
+const TREE_COUNT_MAX = 196;
+/** 树木之间的最小间距（m），避免树干互相穿插。 */
+const TREE_MIN_GAP = 1.6;
+/** 树木分布的外沿系数（相对 `forestOuterRadius`）：树集中在近中景，外圈留给林墙。 */
+const TREE_OUTER_FACTOR = 0.72;
+/** 林下灌木数量（个）：用于把背景补成密林而不是稀疏杆子。 */
+const UNDERSTORY_COUNT = 320;
+/**
+ * 远景林墙：位于森林外沿的一圈高大针叶林。
  * 它不承担"树"的数量，只负责遮住地平线，让背景读作密林而不是稀疏杆子。
  */
-const CANOPY_WALL_INNER = 21.6;
+const CANOPY_WALL_INNER = 18.6;
 const CANOPY_WALL_OUTER = 25.6;
 /** 林墙的圈数。 */
 const CANOPY_WALL_RINGS = 3;
 /** 林墙团块的目标角间距（m）：越小越密，背景越厚。 */
-const CANOPY_WALL_SPACING = 3.6;
+const CANOPY_WALL_SPACING = 3.2;
+/** 针叶树冠的最低层数（层）。 */
+const CONIFER_MIN_TIERS = 3;
+/** 针叶树冠的最高层数（层）。 */
+const CONIFER_MAX_TIERS = 5;
+/** 针叶树冠单层的圆周分段数（段）：低模但足以读出枝叶起伏。 */
+const CONIFER_SEGMENTS = 12;
 /** 地面散落柴根：木桩中心最小避让半径（m）。 */
 const ROOT_KEEP_OUT_CENTER = 1.0;
 /** 地面散落柴根：柴垛锚点最小避让半径（m）。 */
@@ -413,15 +425,20 @@ function createCanopyCookie(): DataTexture {
 /* 森林环带                                                                    */
 /* -------------------------------------------------------------------------- */
 
-/** 单棵树的参数。 */
+/** 单棵针叶树的参数。 */
 interface TreeSpec {
   readonly x: number;
   readonly z: number;
   readonly height: number;
   readonly trunkRadius: number;
+  /** 冠幅直径（m）：最底层枝展的宽度。 */
   readonly crownSpread: number;
-  readonly layers: number;
+  /** 冠层数（层）。 */
+  readonly tiers: number;
+  /** 树冠起点高度（m）：树干在这里以上才开始有枝叶。 */
   readonly trunkTop: number;
+  /** 枝叶随机相位（弧度）：让每棵树的层次错开。 */
+  readonly phase: number;
 }
 
 /**
@@ -432,13 +449,13 @@ interface TreeSpec {
 function createTreeSpecs(rand: () => number): TreeSpec[] {
   const count = TREE_COUNT_MIN + Math.floor(rand() * (TREE_COUNT_MAX - TREE_COUNT_MIN + 1));
   const specs: TreeSpec[] = [];
-  const rMin = GROUND.clearingRadius * 1.03;
+  const rMin = GROUND.clearingRadius * 1.02;
   const rMax = GROUND.forestOuterRadius * TREE_OUTER_FACTOR;
   let attempts = 0;
 
-  while (specs.length < count && attempts < count * 40) {
+  while (specs.length < count && attempts < count * 60) {
     attempts += 1;
-    const radius = rMin + (rMax - rMin) * Math.sqrt(rand());
+    const radius = rMin + (rMax - rMin) * Math.pow(rand(), 1.4);
     const angle = rand() * Math.PI * 2;
     const x = Math.cos(angle) * radius;
     const z = Math.sin(angle) * radius;
@@ -454,19 +471,116 @@ function createTreeSpecs(rand: () => number): TreeSpec[] {
       continue;
     }
 
-    const height = 5 + rand() * 6;
+    const height = 5.5 + rand() * 6.5;
     specs.push({
       x,
       z,
       height,
-      trunkRadius: 0.12 + rand() * 0.2,
-      crownSpread: 1.6 + rand() * 1.8,
-      layers: 2 + Math.floor(rand() * 3),
-      // 树冠起点压到树高的 38%~50%：树干露下半截，剪影读作树而不是杆子。
-      trunkTop: height * (0.38 + rand() * 0.12),
+      trunkRadius: 0.11 + rand() * 0.19,
+      crownSpread: 1.2 + rand() * 1.2,
+      tiers:
+        CONIFER_MIN_TIERS +
+        Math.floor(rand() * (CONIFER_MAX_TIERS - CONIFER_MIN_TIERS + 1)),
+      // 树冠起点压到树高的 4%~12%：高俯角特写的画面上缘只能看到离地 1m 左右的
+      // 林下空间，枝叶必须压到地面附近，背景才读得出"林间"而不是"空旷旷的土面"。
+      trunkTop: height * (0.06 + rand() * 0.1),
+      phase: rand() * Math.PI * 2,
     });
   }
   return specs;
+}
+
+/**
+ * 生成一层针叶枝叶：低模锥体 + 顶点扰动。
+ *
+ * 扰动沿周向叠加低频噪声与"枝序"梳齿波，让锥面出现参差的枝叶起伏；
+ * 底沿再轻微下垂，读作垂枝针叶而不是一只塑料圆锥。
+ */
+/**
+ * 给几何体写入逐顶点色调。
+ *
+ * 同一套针叶材质下，所有树冠会是同一块死绿；
+ * 逐顶点微调（每棵树一个色偏）才能让林墙读成「很多棵树」而不是「一堵绿纸板」。
+ */
+function tintGeometry(geometry: BufferGeometry, red: number, green: number, blue: number): void {
+  const position = geometry.getAttribute('position');
+  const colors = new Float32Array(position.count * 3);
+  for (let i = 0; i < position.count; i += 1) {
+    colors[i * 3] = red;
+    colors[i * 3 + 1] = green;
+    colors[i * 3 + 2] = blue;
+  }
+  geometry.setAttribute('color', new BufferAttribute(colors, 3));
+}
+
+function createConiferTier(
+  radius: number,
+  height: number,
+  phase: number,
+  rand: () => number,
+): BufferGeometry {
+  const cone = new ConeGeometry(radius, height, CONIFER_SEGMENTS, 2, false);
+  const position = cone.getAttribute('position');
+  const noiseSeed = FOREST_SEED + Math.floor(phase * 977) * 31;
+  for (let i = 0; i < position.count; i += 1) {
+    const x = position.getX(i);
+    const y = position.getY(i);
+    const z = position.getZ(i);
+    const len = Math.hypot(x, z);
+    if (len < 1e-4) {
+      continue;
+    }
+    const theta = Math.atan2(z, x);
+    const branch = Math.sin(theta * 6 + phase) * 0.5 + 0.5;
+    const noise = fbm2D(
+      Math.cos(theta) * radius * 1.7 + phase * 3.3,
+      Math.sin(theta) * radius * 1.7 + y * 0.8,
+      noiseSeed,
+      2,
+    );
+    // 扰动要够狠：低模锥体一旦轮廓太规整，逆光下就是一块硬边绿纸板。
+    const scale = 1 + (noise - 0.5) * 0.85 + (branch - 0.5) * 0.3;
+    position.setX(i, x * scale);
+    position.setZ(i, z * scale);
+    position.setY(
+      i,
+      y + (noise - 0.5) * height * 0.16 - Math.max(0, -y / height) * height * 0.12,
+    );
+  }
+  position.needsUpdate = true;
+  cone.computeVertexNormals();
+  // 随机自转：低模锥面被打破对称，剪影不再千树一面。
+  cone.rotateY(rand() * Math.PI * 2);
+  return cone;
+}
+
+/**
+ * 林地草坪的顶点色：木桩周围被踩秃的暖土 → 草绿 → 林缘冷调深苔藓。
+ *
+ * 这层颜色乘在地面贴图上，负责"大尺度"渐变；贴图本身只管近景细节。
+ */
+function groundColorAt(x: number, z: number, radius: number): readonly [number, number, number, number] {
+  const worn = 1 - smoothstep(0.55, GROUND.grass.wornRadius, radius);
+  const grassT = smoothstep(GROUND.grass.wornRadius, GROUND.grass.grassRadius, radius);
+  const mossT = smoothstep(GROUND.grass.grassRadius, GROUND.grass.mossRadius, radius);
+  const mottle = fbm2D(x * 0.55, z * 0.55, GROUND_NOISE_SEED + 17, 3);
+
+  // 草绿基底：只做轻微偏色，草地的主色交给贴图，避免「绿贴图 × 绿顶点色」过饱和。
+  let r = 0.92;
+  let g = 1.0;
+  let b = 0.84;
+  // 踩秃区：暖土。
+  r += (1.0 - r) * worn * 0.75;
+  g += (0.88 - g) * worn * 0.75;
+  b += (0.7 - b) * worn * 0.75;
+  // 林缘：冷调深苔藓。
+  r += (0.56 - r) * mossT;
+  g += (0.68 - g) * mossT;
+  b += (0.56 - b) * mossT;
+  // 大尺度斑驳，避免整片死平。
+  const shade = 0.86 + mottle * 0.26;
+  void grassT;
+  return [r * shade, g * shade, b * shade, 1];
 }
 
 /* -------------------------------------------------------------------------- */
@@ -503,6 +617,7 @@ export function createEnvironment(options: EnvironmentOptions): EnvironmentResul
     segments: GROUND.radialSegments,
     heightAt: groundHeightAt,
     bias: 1.35,
+    colorAt: groundColorAt,
   });
   ownedGeometries.push(groundGeometry);
 
@@ -513,7 +628,7 @@ export function createEnvironment(options: EnvironmentOptions): EnvironmentResul
 
   // 边缘渐隐：外圈用一层顶点色 alpha 的暗色过渡环压暗，
   // 让圆盘边界融进林间阴影，避免露出硬边。
-  const veilInner = GROUND.clearingRadius * 0.72;
+  const veilInner = GROUND.clearingRadius * 0.86;
   const veilOuter = GROUND.forestOuterRadius * 1.004;
   const veilGeometry = buildRadialGrid({
     rInner: veilInner,
@@ -525,8 +640,8 @@ export function createEnvironment(options: EnvironmentOptions): EnvironmentResul
     colorAt: (x, z, radius) => {
       const t = smoothstep(veilInner, veilOuter, radius);
       const mottle = fbm2D(x * 0.22, z * 0.22, FOREST_SEED, 2);
-      const alpha = clamp(Math.pow(t, 1.35) * 0.92 * (0.78 + 0.22 * mottle), 0, 1);
-      return [0.055, 0.075, 0.05, alpha];
+      const alpha = clamp(Math.pow(t, 1.5) * 0.8 * (0.72 + 0.28 * mottle), 0, 1);
+      return [0.062, 0.086, 0.055, alpha];
     },
   });
   ownedGeometries.push(veilGeometry);
@@ -554,99 +669,56 @@ export function createEnvironment(options: EnvironmentOptions): EnvironmentResul
 
   const trunkGeometries: BufferGeometry[] = [];
   const canopyGeometries: BufferGeometry[] = [];
+  const understoryGeometries: BufferGeometry[] = [];
+  const farCanopyGeometries: BufferGeometry[] = [];
   const up = new Vector3(0, 1, 0);
 
   for (const tree of treeSpecs) {
     const baseY = groundHeightAt(tree.x, tree.z) - 0.18;
 
-    // 树干：略带锥度的低面数圆柱，向上略微倾斜。
-    const trunkHeight = tree.trunkTop + 0.6;
+    // 树干：略带锥度的低面数圆柱，向上略微倾斜；露出树皮，剪影读作针叶树。
+    const trunkHeight = tree.trunkTop + 0.5;
     const trunk = new CylinderGeometry(
-      tree.trunkRadius * 0.55,
+      tree.trunkRadius * 0.5,
       tree.trunkRadius,
       trunkHeight,
-      9,
+      7,
       2,
       true,
     );
-    trunk.rotateZ((treeRand() - 0.5) * 0.09);
-    trunk.rotateX((treeRand() - 0.5) * 0.09);
+    trunk.rotateZ((treeRand() - 0.5) * 0.07);
+    trunk.rotateX((treeRand() - 0.5) * 0.07);
     trunk.translate(tree.x, baseY + trunkHeight * 0.5, tree.z);
     trunkGeometries.push(trunk);
 
-    // 冠幅半径基准：保证树冠总宽落在 1.6m~3.4m 区间内。
-    const crownBase = tree.crownSpread * 0.46;
+    // 每棵树一个色偏：明度与冷暖各偏一点，林墙才有层次而不是一块死绿。
+    const treeShade = 0.68 + treeRand() * 0.5;
+    const treeWarm = treeRand();
+    const tintRed = treeShade * (0.93 + treeWarm * 0.14);
+    const tintGreen = treeShade * (0.98 + treeWarm * 0.04);
+    const tintBlue = treeShade * (1.04 - treeWarm * 0.18);
 
-    // 斜枝：从树干中上部伸出，末端托住树冠，剪影不再是一根光杆。
-    const branchCount = 2 + Math.floor(treeRand() * 2);
-    for (let b = 0; b < branchCount; b += 1) {
-      const attachT = 0.5 + treeRand() * 0.42;
-      const attachY = baseY + tree.trunkTop * attachT;
-      const angle = treeRand() * Math.PI * 2;
-      const length = crownBase * (1.1 + treeRand() * 0.7);
-      const tilt = 0.5 + treeRand() * 0.42;
-      const direction = new Vector3(
-        Math.cos(angle) * Math.sin(tilt),
-        Math.cos(tilt),
-        Math.sin(angle) * Math.sin(tilt),
+    // 树冠：3~5 层针叶锥体，自下而上逐层收窄，层与层互相咬合不留缝。
+    const crownSpan = tree.height - tree.trunkTop;
+    const tierStep = crownSpan / tree.tiers;
+    const baseRadius = tree.crownSpread * 0.5;
+    for (let i = 0; i < tree.tiers; i += 1) {
+      const t = tree.tiers === 1 ? 0 : i / (tree.tiers - 1);
+      const radius = baseRadius * Math.pow(1 - t * 0.78, 1.05) * (0.88 + treeRand() * 0.2);
+      const tierHeight = tierStep * (1.45 + treeRand() * 0.35);
+      const tierBaseY = baseY + tree.trunkTop + tierStep * i * 0.82;
+      const tier = createConiferTier(radius, tierHeight, tree.phase + i * 0.7, treeRand);
+      tier.translate(
+        tree.x + (treeRand() - 0.5) * radius * 0.12,
+        tierBaseY + tierHeight * 0.5,
+        tree.z + (treeRand() - 0.5) * radius * 0.12,
       );
-      const branch = new CylinderGeometry(
-        tree.trunkRadius * 0.16,
-        tree.trunkRadius * 0.4,
-        length,
-        5,
-        1,
-        true,
-      );
-      branch.applyQuaternion(new Quaternion().setFromUnitVectors(up, direction));
-      branch.translate(
-        tree.x + direction.x * length * 0.5,
-        attachY + direction.y * length * 0.5,
-        tree.z + direction.z * length * 0.5,
-      );
-      trunkGeometries.push(branch);
-    }
-
-    // 树冠：2~4 层，每层由 2~3 个交错的扁球组成；越往上略收窄。
-    const crownSpan = Math.min(
-      tree.height - tree.trunkTop,
-      crownBase * (tree.layers <= 2 ? 2.2 : 3),
-    );
-    const layerStep = crownSpan / Math.max(1, tree.layers - 1);
-    for (let i = 0; i < tree.layers; i += 1) {
-      const t = tree.layers === 1 ? 0 : i / (tree.layers - 1);
-      const layerY = baseY + tree.trunkTop + crownSpan * t;
-      const crownRadius = crownBase * (1.06 - 0.18 * t) * (0.9 + treeRand() * 0.22);
-      // 竖直半轴：尽量让上下层咬合，但不超过扁球的观感上限。
-      const halfHeight = clamp(
-        Math.max(crownRadius * 0.52, layerStep * 0.55),
-        crownRadius * 0.5,
-        crownRadius * 0.95,
-      );
-      const blobCount = 2 + (treeRand() < 0.5 ? 1 : 0);
-      const layerPhase = treeRand() * Math.PI * 2;
-      for (let k = 0; k < blobCount; k += 1) {
-        const blobAngle = layerPhase + (k / blobCount) * Math.PI * 2 + (treeRand() - 0.5) * 0.6;
-        const blobOffset = crownRadius * (0.18 + treeRand() * 0.42);
-        const blob = new SphereGeometry(1, 9, 6);
-        blob.scale(
-          crownRadius * (0.82 + treeRand() * 0.3),
-          halfHeight,
-          crownRadius * (0.82 + treeRand() * 0.3),
-        );
-        blob.rotateY(treeRand() * Math.PI * 2);
-        blob.rotateX((treeRand() - 0.5) * 0.4);
-        blob.translate(
-          tree.x + Math.cos(blobAngle) * blobOffset,
-          layerY + (treeRand() - 0.5) * crownRadius * 0.18,
-          tree.z + Math.sin(blobAngle) * blobOffset,
-        );
-        canopyGeometries.push(blob);
-      }
+      tintGeometry(tier, tintRed, tintGreen, tintBlue);
+      canopyGeometries.push(tier);
     }
   }
 
-  // 远景林墙：森林外沿几圈高大树冠团块，遮住地平线，
+  // 远景林墙：森林外沿几圈高大针叶林，遮住地平线，
   // 让背景读作密林而不是稀疏杆子（不计入树木数量）。
   for (let ring = 0; ring < CANOPY_WALL_RINGS; ring += 1) {
     const band = (CANOPY_WALL_OUTER - CANOPY_WALL_INNER) / CANOPY_WALL_RINGS;
@@ -662,32 +734,62 @@ export function createEnvironment(options: EnvironmentOptions): EnvironmentResul
       const radius = rInner + band * treeRand();
       const x = Math.cos(angle) * radius;
       const z = Math.sin(angle) * radius;
-      const blobRadius = 2.6 + treeRand() * 2.4;
-      const wallHeight = 7 + treeRand() * 6;
-      const blob = new SphereGeometry(1, 9, 6);
-      blob.scale(blobRadius, wallHeight * 0.5, blobRadius * (0.8 + treeRand() * 0.34));
-      blob.rotateY(treeRand() * Math.PI * 2);
-      // 埋深一点，保证林墙根部与地面之间不漏出天空缝隙。
-      blob.translate(x, groundHeightAt(x, z) + wallHeight * 0.5 - 1.4, z);
-      canopyGeometries.push(blob);
+      const wallHeight = 8 + treeRand() * 7;
+      const blobRadius = 1.7 + treeRand() * 1.9;
+      // 每棵远景树：2~3 层锥体叠出针叶剪影。
+      const tiers = 2 + Math.floor(treeRand() * 2);
+      for (let k = 0; k < tiers; k += 1) {
+        const t = tiers === 1 ? 0 : k / (tiers - 1);
+        const tierRadius = blobRadius * (1 - 0.58 * t) * (0.9 + treeRand() * 0.2);
+        const tierHeight = wallHeight * (1 - 0.26 * t) * (0.52 + treeRand() * 0.18);
+        const cone = new ConeGeometry(tierRadius, tierHeight, 7, 1, false);
+        cone.rotateY(treeRand() * Math.PI * 2);
+        cone.translate(
+          x + (treeRand() - 0.5) * blobRadius * 0.3,
+          groundHeightAt(x, z) + tierHeight * 0.5 + wallHeight * 0.34 * k,
+          z + (treeRand() - 0.5) * blobRadius * 0.3,
+        );
+        const farShade = 0.52 + treeRand() * 0.22;
+        tintGeometry(cone, farShade * 0.82, farShade * 0.94, farShade * 1.08);
+        farCanopyGeometries.push(cone);
+      }
     }
   }
 
-  // 林下灌木：把林缘补成连续植被，背景读作密林而不是稀疏杆子。
-  const understoryRMin = GROUND.clearingRadius * 0.94;
-  const understoryRMax = GROUND.forestOuterRadius * 0.98;
+  // 林下灌木与蕨丛：把林缘补成连续植被，背景读作密林而不是稀疏杆子。
+  // 高俯角镜头只能看到离地 1m 左右的林下层，所以灌木必须够密、够暗、够矮，
+  // 才能在画面上缘连成一条"林墙"，把空旷的土面挡在身后。
+  const understoryRMin = GROUND.clearingRadius * 1.35;
+  const understoryRMax = GROUND.clearingRadius * 2.6;
   for (let i = 0; i < UNDERSTORY_COUNT; i += 1) {
-    const radius = understoryRMin + (understoryRMax - understoryRMin) * Math.sqrt(treeRand());
+    const radius = understoryRMin + (understoryRMax - understoryRMin) * Math.pow(treeRand(), 1.7);
     const angle = treeRand() * Math.PI * 2;
     const x = Math.cos(angle) * radius;
     const z = Math.sin(angle) * radius;
-    const blobRadius = 0.62 + treeRand() * 1.05;
-    const blobHeight = 0.55 + treeRand() * 1.75;
-    const blob = new SphereGeometry(1, 8, 5);
-    blob.scale(blobRadius, blobHeight * 0.55, blobRadius * (0.85 + treeRand() * 0.3));
-    blob.rotateY(treeRand() * Math.PI * 2);
-    blob.translate(x, groundHeightAt(x, z) + blobHeight * 0.42, z);
-    canopyGeometries.push(blob);
+    const blobRadius = 0.26 + treeRand() * 0.56;
+    const blobHeight = 0.44 + treeRand() * 0.82;
+    // 灌木：2~3 层小锥体叠出蓬松轮廓。
+    const layers = 2 + (treeRand() < 0.55 ? 1 : 0);
+    for (let k = 0; k < layers; k += 1) {
+      const t = layers === 1 ? 0 : k / (layers - 1);
+      const tierRadius = blobRadius * (1 - 0.48 * t) * (0.85 + treeRand() * 0.25);
+      const tierHeight = blobHeight * (1 - 0.3 * t) * (0.9 + treeRand() * 0.25);
+      const tier = createConiferTier(tierRadius, tierHeight, treeRand() * 6.283, treeRand);
+      tier.translate(
+        x + (treeRand() - 0.5) * blobRadius * 0.3,
+        groundHeightAt(x, z) + tierHeight * 0.42 + blobHeight * 0.2 * k,
+        z + (treeRand() - 0.5) * blobRadius * 0.3,
+      );
+      const bushShade = 0.66 + treeRand() * 0.46;
+      const bushWarm = treeRand();
+      tintGeometry(
+        tier,
+        bushShade * (0.94 + bushWarm * 0.12),
+        bushShade,
+        bushShade * (1.02 - bushWarm * 0.14),
+      );
+      understoryGeometries.push(tier);
+    }
   }
 
   const trunkGeometry = mergeGeometries(trunkGeometries, false);
@@ -700,6 +802,8 @@ export function createEnvironment(options: EnvironmentOptions): EnvironmentResul
     const trunks = new Mesh(trunkGeometry, materials.bark);
     trunks.name = `${NODE_PREFIX}trunks`;
     trunks.userData = { treeCount: treeSpecs.length };
+    trunks.castShadow = true;
+    trunks.receiveShadow = true;
     group.add(trunks);
   }
 
@@ -710,14 +814,45 @@ export function createEnvironment(options: EnvironmentOptions): EnvironmentResul
   if (canopyGeometry) {
     ownedGeometries.push(canopyGeometry);
     canopyGeometry.computeBoundingSphere();
-    const canopy = new Mesh(canopyGeometry, materials.foliage);
+    // 树冠用压暗的"林墙"材质：近处压暗的针叶林才是背景，不能和前景抢亮度。
+    const canopy = new Mesh(canopyGeometry, materials.foliageFar);
     canopy.name = `${NODE_PREFIX}canopy`;
-    canopy.userData = { understoryCount: UNDERSTORY_COUNT };
+    canopy.userData = { treeCount: treeSpecs.length };
+    canopy.castShadow = true;
+    canopy.receiveShadow = true;
     group.add(canopy);
   }
 
+  const understoryGeometry = mergeGeometries(understoryGeometries, false);
+  for (const geometry of understoryGeometries) {
+    geometry.dispose();
+  }
+  if (understoryGeometry) {
+    ownedGeometries.push(understoryGeometry);
+    understoryGeometry.computeBoundingSphere();
+    const understory = new Mesh(understoryGeometry, materials.foliage);
+    understory.name = `${NODE_PREFIX}understory`;
+    understory.userData = { understoryCount: UNDERSTORY_COUNT };
+    understory.castShadow = true;
+    understory.receiveShadow = true;
+    group.add(understory);
+  }
+
+  const farCanopyGeometry = mergeGeometries(farCanopyGeometries, false);
+  for (const geometry of farCanopyGeometries) {
+    geometry.dispose();
+  }
+  if (farCanopyGeometry) {
+    ownedGeometries.push(farCanopyGeometry);
+    farCanopyGeometry.computeBoundingSphere();
+    const farCanopy = new Mesh(farCanopyGeometry, materials.foliageFar);
+    farCanopy.name = `${NODE_PREFIX}canopy-far`;
+    farCanopy.receiveShadow = true;
+    group.add(farCanopy);
+  }
+
   /* ---------------------------------------------------------------------- */
-  /* 3. 木屑池与碎屑                                                         */
+  /* 3. 木屑薄层与散落木片                                                */
   /* ---------------------------------------------------------------------- */
 
   // 方位角约定与 `types.ts` 的 `atan2(x, z)` 一致：0 指向 +Z，顺时针增大。
@@ -727,28 +862,29 @@ export function createEnvironment(options: EnvironmentOptions): EnvironmentResul
 
   const poolGeometry = new CylinderGeometry(
     SAWDUST.radius,
-    SAWDUST.radius * 1.1,
+    SAWDUST.radius * 1.14,
     SAWDUST.thickness,
-    30,
+    24,
     1,
     false,
   );
-  // 顶面堆成缓丘，边缘做不规则抖动：屑堆读作自然堆积，而不是一枚 CAD 圆盘。
+  // 边缘做强烈的不规则抖动：薄层读作自然堆积的碎屑，而不是一枚 CAD 圆饼。
   const poolPositions = poolGeometry.getAttribute('position');
   const poolPhase = treeRand() * Math.PI * 2;
   /** 屑堆边缘的径向抖动系数（角度 → 半径倍率）。 */
   const poolWobble = (theta: number): number =>
     1 +
-    0.075 * Math.sin(theta * 3 + poolPhase) +
-    0.045 * Math.sin(theta * 7 - poolPhase * 1.7);
+    0.14 * Math.sin(theta * 3 + poolPhase) +
+    0.09 * Math.sin(theta * 7 - poolPhase * 1.7) +
+    0.05 * Math.sin(theta * 11 + poolPhase * 0.6);
   /** 屑堆顶面在给定极坐标处的高度（世界坐标，木桩中心为原点）。 */
   const poolTopHeight = (radius: number, theta: number): number => {
     const rn = Math.min(1, (radius * poolWobble(theta)) / SAWDUST.radius);
     return (
       sawdustBaseY +
       SAWDUST.thickness * 0.5 +
-      SAWDUST.thickness * (0.42 + 0.55 * (1 - rn * rn)) +
-      SAWDUST.thickness * 0.14 * Math.sin(theta * 5 + poolPhase)
+      SAWDUST.thickness * (0.32 + 0.5 * (1 - rn * rn)) +
+      SAWDUST.thickness * 0.16 * Math.sin(theta * 5 + poolPhase)
     );
   };
   for (let i = 0; i < poolPositions.count; i += 1) {
@@ -767,8 +903,8 @@ export function createEnvironment(options: EnvironmentOptions): EnvironmentResul
       const rn = Math.min(1, (radius * scaled) / SAWDUST.radius);
       poolPositions.setY(
         i,
-        SAWDUST.thickness * (0.42 + 0.55 * (1 - rn * rn)) +
-          SAWDUST.thickness * 0.14 * Math.sin(theta * 5 + poolPhase),
+        SAWDUST.thickness * (0.32 + 0.5 * (1 - rn * rn)) +
+          SAWDUST.thickness * 0.16 * Math.sin(theta * 5 + poolPhase),
       );
     }
   }
@@ -782,7 +918,7 @@ export function createEnvironment(options: EnvironmentOptions): EnvironmentResul
   sawdustPool.receiveShadow = true;
   group.add(sawdustPool);
 
-  // 木屑颗粒：小碎片实例化，落在池面并带高度抖动。
+  // 木屑颗粒：小碎片实例化，落在薄层上并带高度抖动。
   const grainGeometry = new CylinderGeometry(0.5, 0.34, 0.36, 5, 1, false);
   ownedGeometries.push(grainGeometry);
   const grains = new InstancedMesh(grainGeometry, materials.sawdust, SAWDUST.grainCount);
@@ -796,11 +932,11 @@ export function createEnvironment(options: EnvironmentOptions): EnvironmentResul
   for (let i = 0; i < SAWDUST.grainCount; i += 1) {
     const angle = treeRand() * Math.PI * 2;
     const radius = Math.sqrt(treeRand()) * SAWDUST.radius * 0.98;
-    const size = 0.01 + treeRand() * 0.025;
+    const size = 0.008 + treeRand() * 0.018;
     grainPosition.set(
       sawdustX + Math.cos(angle) * radius,
-      // 贴着堆面摆放，再加一点高度抖动。
-      poolTopHeight(radius, angle) + size * 0.18 + treeRand() * 0.008,
+      // 贴着薄层摆放，再加一点高度抖动。
+      poolTopHeight(radius, angle) + size * 0.18 + treeRand() * 0.006,
       sawdustZ + Math.sin(angle) * radius,
     );
     grainEuler.rotation.set(treeRand() * Math.PI, treeRand() * Math.PI, treeRand() * Math.PI);
@@ -813,6 +949,39 @@ export function createEnvironment(options: EnvironmentOptions): EnvironmentResul
   grains.instanceMatrix.needsUpdate = true;
   grains.computeBoundingSphere();
   group.add(grains);
+
+  // 散落木片：绕木桩根部摊开的一圈扁平碎块，把"奶酪圆饼"换成自然碎屑。
+  const chipGeometry = new BoxGeometry(1, 0.14, 0.46);
+  ownedGeometries.push(chipGeometry);
+  const chips = new InstancedMesh(chipGeometry, materials.sawdust, SAWDUST.chipCount);
+  chips.name = `${NODE_PREFIX}sawdust-chips`;
+  chips.receiveShadow = true;
+  const chipMatrix = new Matrix4();
+  const chipPosition = new Vector3();
+  const chipQuaternion = new Quaternion();
+  const chipScale = new Vector3();
+  const chipEuler = new Object3D();
+  for (let i = 0; i < SAWDUST.chipCount; i += 1) {
+    const angle = treeRand() * Math.PI * 2;
+    const radius = 0.42 + Math.sqrt(treeRand()) * SAWDUST.chipSpread;
+    const chipX = Math.cos(angle) * radius;
+    const chipZ = Math.sin(angle) * radius;
+    const size = 0.03 + treeRand() * 0.065;
+    chipPosition.set(chipX, groundHeightAt(chipX, chipZ) + size * 0.06, chipZ);
+    chipEuler.rotation.set(
+      (treeRand() - 0.5) * 0.5,
+      treeRand() * Math.PI * 2,
+      (treeRand() - 0.5) * 0.5,
+    );
+    chipEuler.updateMatrix();
+    chipQuaternion.setFromRotationMatrix(chipEuler.matrix);
+    chipScale.set(size, size * 0.9, size);
+    chipMatrix.compose(chipPosition, chipQuaternion, chipScale);
+    chips.setMatrixAt(i, chipMatrix);
+  }
+  chips.instanceMatrix.needsUpdate = true;
+  chips.computeBoundingSphere();
+  group.add(chips);
 
   /* ---------------------------------------------------------------------- */
   /* 4. 地面散落柴根（纯装饰）                                                */
@@ -906,7 +1075,7 @@ export function createEnvironment(options: EnvironmentOptions): EnvironmentResul
   if (rootBodyGeometry) {
     ownedGeometries.push(rootBodyGeometry);
     rootBodyGeometry.computeBoundingSphere();
-    const rootsMesh = new Mesh(rootBodyGeometry, materials.bark);
+    const rootsMesh = new Mesh(rootBodyGeometry, materials.woodDebris);
     rootsMesh.name = `${NODE_PREFIX}ground-roots`;
     rootsMesh.receiveShadow = true;
     group.add(rootsMesh);

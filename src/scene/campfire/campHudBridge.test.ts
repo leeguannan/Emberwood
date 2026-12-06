@@ -23,6 +23,7 @@ import {
   buildCampHudButtons,
   buildCampHudModel,
   buildChoppingHudModel,
+  formatDivertLabel,
   buildChoppingHudModelFromBridge,
   formatBrewHint,
   formatCampCountdown,
@@ -193,43 +194,46 @@ describe('HUD 模型', () => {
     assert.equal(buildCampHudModel(state).ember, true);
   });
 
-  it('劈柴页模型带添柴可用态', () => {
+  it('劈柴页模型带回营按钮与成根数量', () => {
     const state = makeState({ woodStack: 2, fireRatio: 0.6 });
-    const model = buildChoppingHudModel(state);
-    assert.equal(model.addFuelEnabled, true);
-    assert.equal(model.fuelExtensionText, '+32s');
+    const model = buildChoppingHudModel(state, 3);
+    assert.equal(model.returnLabel, '带着木柴回篝火（+3 根）');
+    assert.equal(model.returnEnabled, true);
   });
 
-  it('劈柴页没有柴时添柴按钮禁用', () => {
+  it('劈柴页模型不再带添柴与分流开关', () => {
     const state = makeState({ woodStack: 0 });
-    assert.equal(buildChoppingHudModel(state).addFuelEnabled, false);
+    const model = buildChoppingHudModel(state) as unknown as {
+      addFuelEnabled?: unknown;
+      fuelExtensionText?: unknown;
+      divertLabel?: unknown;
+    };
+    assert.equal(model.addFuelEnabled, undefined, '劈柴页不该再有添柴按钮');
+    assert.equal(model.fuelExtensionText, undefined, '劈柴页不该再有添柴时长');
+    assert.equal(model.divertLabel, undefined, '劈柴页不该再有木材分流开关');
   });
 
-  it('劈柴页木料分流开关跟着状态翻转', () => {
+  it('劈柴页没有成根木柴时按钮写 +0 根', () => {
+    const state = makeState({ woodStack: 0 });
+    assert.equal(buildChoppingHudModel(state, 0).returnLabel, '带着木柴回篝火（+0 根）');
+  });
+
+  it('营地页木料分流开关跟着状态翻转', () => {
     const toStack = makeState({ divertToTimber: false });
-    assert.equal(buildChoppingHudModel(toStack).divertEnabled, false);
-    assert.equal(buildChoppingHudModel(toStack).divertLabel, '木材→柴垛');
+    assert.equal(formatDivertLabel(toStack.divertToTimber), '→柴垛');
 
     const toTimber = makeState({ divertToTimber: true });
-    assert.equal(buildChoppingHudModel(toTimber).divertEnabled, true);
-    assert.equal(buildChoppingHudModel(toTimber).divertLabel, '木材→建材');
-  });
-
-  it('桥模型的分流开关保持关闭（桥不暴露该状态）', () => {
-    const state = makeState({ divertToTimber: true, woodStack: 2, fireRatio: 0.6 });
-    const fromBridge = buildChoppingHudModelFromBridge(toCampStateBridge(state));
-    assert.equal(fromBridge.divertEnabled, false);
-    assert.equal(fromBridge.divertLabel, '木材→柴垛');
+    assert.equal(formatDivertLabel(toTimber.divertToTimber), '→建材');
   });
 
   it('桥模型与完整状态模型口径一致', () => {
     const state = makeState({ woodStack: 2, fireRatio: 0.6 });
     const bridge = toCampStateBridge(state);
-    const fromBridge = buildChoppingHudModelFromBridge(bridge);
-    const fromState = buildChoppingHudModel(state);
+    const fromBridge = buildChoppingHudModelFromBridge(bridge, 2);
+    const fromState = buildChoppingHudModel(state, 2);
     assert.equal(fromBridge.countdownText, fromState.countdownText);
-    assert.equal(fromBridge.addFuelEnabled, fromState.addFuelEnabled);
-    assert.equal(fromBridge.fuelExtensionText, fromState.fuelExtensionText);
+    assert.equal(fromBridge.returnLabel, fromState.returnLabel);
+    assert.equal(fromBridge.returnEnabled, fromState.returnEnabled);
   });
 });
 

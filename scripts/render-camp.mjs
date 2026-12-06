@@ -101,8 +101,11 @@ const HTML_TEMPLATE = `<!DOCTYPE html>
 <meta charset="utf-8" />
 <title>Emberwood · 篝火营地取景</title>
 <style>
-  html, body { margin: 0; padding: 0; background: #0b0d0c; overflow: hidden; }
-  #stage { position: relative; width: 100vw; height: 100vh; }
+  /* 画布必须按「截图尺寸」铺满，不能用 100vh：
+     无头 Chrome 的布局视口比 --window-size 矮一截（工具栏高度），
+     100vh 撑不满就会在截图底部留下一条纯黑遮幅。 */
+  html, body { margin: 0; padding: 0; background: #0b0d0c; overflow: hidden; width: __WIDTH__px; height: __HEIGHT__px; }
+  #stage { position: relative; width: __WIDTH__px; height: __HEIGHT__px; }
   canvas { display: block; }
 </style>
 <script type="importmap">
@@ -208,7 +211,11 @@ async function main() {
       .replace('__STAGE__', String(args.stage))
       .replace('__SCENE__', args.scene)
       .replace('__SHOW_FOX__', String(args.fox))
-      .replace('__ZEN__', String(args.zen)),
+      .replace('__ZEN__', String(args.zen))
+      // 注意用全局替换：__WIDTH__ / __HEIGHT__ 在样式里各出现两次
+      // （html/body 与 #stage），只替换第一次会让 #stage 拿到非法声明。
+      .replace(/__WIDTH__/g, String(args.width))
+      .replace(/__HEIGHT__/g, String(args.height)),
     'utf8',
   );
 

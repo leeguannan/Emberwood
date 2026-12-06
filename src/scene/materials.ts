@@ -125,12 +125,32 @@ export function createMaterialLibrary(options: MaterialLibraryOptions): Material
   });
 
   /**
+   * 地面散落的旧柴根：风化发暗的旧木。
+   *
+   * 直接用树皮材质会读成一地白棍子（树皮贴图本身偏白桦木色），
+   * 这里压一层暗褐色，让它退回"背景杂物"的层级。
+   */
+  const woodDebris = new MeshStandardMaterial({
+    name: 'wood-debris',
+    map: textures.bark.albedo,
+    normalMap: textures.bark.normalMap,
+    roughnessMap: textures.bark.roughnessMap,
+    aoMap: textures.bark.aoMap,
+    aoMapIntensity: 0.9,
+    normalScale: new Vector2(MATERIALS.barkNormalScale, MATERIALS.barkNormalScale),
+    roughness: 0.98,
+    metalness: 0,
+    color: 0x6b5942,
+    envMapIntensity,
+    side: FrontSide,
+  });
+
+  /**
    * 三套木材材质按 `MATERIAL_GROUP` 建立映射。
    *
    * 用 `Record<MaterialGroupIndex, MeshStandardMaterial>` 是为了让「漏写某个材质组」
    * 在编译期就报错，而不是运行时才发现数组下标错位。
-   */
-  const woodByGroup: Record<MaterialGroupIndex, MeshStandardMaterial> = {
+   */  const woodByGroup: Record<MaterialGroupIndex, MeshStandardMaterial> = {
     [MATERIAL_GROUP.BARK]: bark,
     [MATERIAL_GROUP.END_GRAIN]: endGrain,
     [MATERIAL_GROUP.HEARTWOOD]: heartwood,
@@ -150,7 +170,12 @@ export function createMaterialLibrary(options: MaterialLibraryOptions): Material
   /* 地面 / 木屑 / 落叶 / 树冠                                                */
   /* ---------------------------------------------------------------------- */
 
-  /** 林地地面：土壤贴图，粗糙度接近 1，靠 AO 表现坑洼。 */
+  /**
+   * 林地地面：苔藓草地贴图，粗糙度接近 1，靠 AO 表现坑洼。
+   *
+   * `vertexColors` 打开后由 `environment.ts` 的地面顶点色接管大尺度渐变
+   * （踩秃暖土 → 草绿 → 林缘深苔藓），贴图只负责近景细节。
+   */
   const ground = new MeshStandardMaterial({
     name: 'ground',
     map: textures.ground.albedo,
@@ -161,16 +186,17 @@ export function createMaterialLibrary(options: MaterialLibraryOptions): Material
     normalScale: new Vector2(0.75, 0.75),
     roughness: 0.95,
     metalness: 0,
+    vertexColors: true,
     envMapIntensity,
     side: FrontSide,
   });
 
-  /** 木屑池：借用心材纤维贴图做底纹，再用暖白色整体提亮。 */
+  /** 木屑薄层：借用心材纤维贴图做底纹，压成低饱和的浅木色。 */
   const sawdust = new MeshStandardMaterial({
     name: 'sawdust',
     map: textures.heartwood.albedo,
-    color: 0xd6b184,
-    roughness: 0.98,
+    color: 0x9d907c,
+    roughness: 0.99,
     metalness: 0,
     envMapIntensity,
     side: FrontSide,
@@ -189,10 +215,29 @@ export function createMaterialLibrary(options: MaterialLibraryOptions): Material
   /** 树冠：绿色系、高粗糙度；平滑着色以逼近叶簇的体积感（几何为低模，轮廓仍为程式化）。 */
   const foliage = new MeshStandardMaterial({
     name: 'foliage',
-    color: 0x4f7c35,
+    color: 0x2f4522,
     roughness: 0.95,
     metalness: 0,
-    flatShading: false,
+    // 逐顶点色调：每棵树/每丛灌木各偏一点，林墙才不是一块死绿。
+    vertexColors: true,
+    // 平面着色：低模针叶层按面片着色，枝叶起伏才有明暗层次，
+    // 否则一片平滑绿面会读成剪纸。
+    flatShading: true,
+    envMapIntensity,
+    side: DoubleSide,
+  });
+
+  /**
+   * 远景针叶林：压暗并偏冷，制造空气透视，
+   * 让背景林墙退到剪影层而不是和近景树抢注意力。
+   */
+  const foliageFar = new MeshStandardMaterial({
+    name: 'foliage-far',
+    color: 0x22331a,
+    roughness: 0.98,
+    metalness: 0,
+    vertexColors: true,
+    flatShading: true,
     envMapIntensity,
     side: DoubleSide,
   });
@@ -210,6 +255,8 @@ export function createMaterialLibrary(options: MaterialLibraryOptions): Material
     sawdust,
     leafLitter,
     foliage,
+    foliageFar,
+    woodDebris,
   ];
 
   /**
@@ -266,6 +313,8 @@ export function createMaterialLibrary(options: MaterialLibraryOptions): Material
     sawdust,
     leafLitter,
     foliage,
+    foliageFar,
+    woodDebris,
     applyEnvironment,
     dispose(): void {
       for (const material of allMaterials) {

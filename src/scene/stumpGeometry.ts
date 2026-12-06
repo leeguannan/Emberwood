@@ -1,9 +1,11 @@
 /**
  * Emberwood（燃薪）· 程序化根瘤大木桩 MeshData
  *
- * 输出的 MeshData 严格符合 meshSlicer 的契约：
+ * 输出的 MeshData 严格符合 meshSlicer / meshBuilder 的契约：
  *   · 三个连续 group，材质下标固定为 MATERIAL_GROUP.BARK(0) / END_GRAIN(1) / HEARTWOOD(2)
- *   · group 的 start/count 均为顶点索引，count 是 3 的倍数（整三角形）
+ *   · 顶点是非索引化展开（每个三角形三个独立顶点），group 的 start/count 为顶点口径，
+ *     count 必须是 3 的倍数
+ *   · 所有三角形的绕序一致朝外（顶面 +Y、底面 -Y、侧壁径向朝外）
  *   · HEARTWOOD 组初始为空（真正的劈裂剖面由 meshSlicer 的 addFanCap 写入）
  */
 
@@ -11,10 +13,10 @@ import {
   MATERIAL_GROUP,
   type MaterialGroupIndex,
   type MeshData,
-  type MeshGroupRange,
 } from '../game/meshSlicer.ts';
 
 import { STUMP } from './config.ts';
+import { MeshBuilder } from './meshBuilder.ts';
 
 /** 程序化细节的固定随机种子（保证每次生成完全一致）。 */
 const STUMP_SEED = 90210;
@@ -61,121 +63,19 @@ interface TopBurl {
   readonly amplitude: number;
 }
 
-/** 顶点累加器：按材质分组输出连续 group。 */
-class MeshAccumulator {
-  readonly positions: number[] = [];
-  readonly normals: number[] = [];
-  readonly uvs: number[] = [];
-  readonly groups: MeshGroupRange[] = [];
-
-  private readonly normalAccumulator: number[] = [];
-  private groupStart = 0;
-  private groupOpen = false;
-  private groupMaterial: MaterialGroupIndex = MATERIAL_GROUP.BARK;
-
-  get vertexCount(): number {
-    return this.positions.length / 3;
-  }
-
-  beginGroup(materialIndex: MaterialGroupIndex): void {
-    if (this.groupOpen && this.groupMaterial === materialIndex) return;
-    if (this.groupOpen) {
-      this.groups.push({
-        start: this.groupStart,
-        count: this.vertexCount - this.groupStart,
-        materialIndex: this.groupMaterial,
-      });
-    }
-    this.groupStart = this.vertexCount;
-    this.groupMaterial = materialIndex;
-    this.groupOpen = true;
-  }
-
-  pushVertex(x: number, y: number, z: number, u: number, v: number): number {
-    const index = this.vertexCount;
-    this.positions.push(x, y, z);
-    this.uvs.push(u, v);
-    this.normals.push(0, 0, 0);
-    this.normalAccumulator.push(0, 0, 0);
-    return index;
-  }
-
-  pushTriangle(a: number, b: number, c: number): void {
-    const p = this.positions;
-    const ax = p[a * 3]! - p[b * 3]!;
-    const ay = p[a * 3 + 1]! - p[b * 3 + 1]!;
-    const az = p[a * 3 + 2]! - p[b * 3 + 2]!;
-    const bx = p[c * 3]! - p[a * 3]!;
-    const by = p[c * 3 + 1]! - p[a * 3 + 1]!;
-    const bz = p[c * 3 + 2]! - p[a * 3 + 2]!;
-    // 外向法线 = (b - a) × (c - a)
-    const nx = ay * bz - az * by;
-    const ny = az * bx - ax * bz;
-    const nz = ax * by - ay * bx;
-    for (const index of [a, b, c]) {
-      this.normalAccumulator[index * 3]! += nx;
-      this.normalAccumulator[index * 3 + 1]! += ny;
-      this.normalAccumulator[index * 3 + 2]! += nz;
-    }
-  }
-
-  /** 计算平滑法线并收尾。 */
-  finish(): MeshData {
-    if (this.groupOpen) {
-      this.groups.push({
-        start: this.groupStart,
-        count: this.vertexCount - this.groupStart,
-        materialIndex: this.groupMaterial,
-      });
-      this.groupOpen = false;
-    }
-    // 保证材质组顺序固定为 BARK → END_GRAIN → HEARTWOOD，且第三组始终存在（可为空）。
-    const order = [
-      MATERIAL_GROUP.BARK,
-      MATERIAL_GROUP.END_GRAIN,
-      MATERIAL_GROUP.HEARTWOOD,
-    ] as const;
-    const ordered: MeshGroupRange[] = [];
-    for (const materialIndex of order) {
-      const found = this.groups.find((group) => group.materialIndex === materialIndex);
-      if (found) {
-        ordered.push(found);
-      } else {
-        const last = ordered.length > 0 ? ordered[ordered.length - 1]! : { start: 0, count: 0 };
-        ordered.push({
-          start: last.start + last.count,
-          count: 0,
-          materialIndex,
-        });
-      }
-    }
-
-    for (let i = 0; i < this.normalAccumulator.length; i += 3) {
-      const x = this.normalAccumulator[i]!;
-      const y = this.normalAccumulator[i + 1]!;
-      const z = this.normalAccumulator[i + 2]!;
-      const length = Math.hypot(x, y, z);
-      if (length < 1e-9) {
-        this.normals[i] = 0;
-        this.normals[i + 1] = 1;
-        this.normals[i + 2] = 0;
-      } else {
-        this.normals[i] = x / length;
-        this.normals[i + 1] = y / length;
-        this.normals[i + 2] = z / length;
-      }
-    }
-
-    return {
-      positions: new Float32Array(this.positions),
-      normals: new Float32Array(this.normals),
-      uvs: new Float32Array(this.uvs),
-      groups: ordered,
-    };
-  }
+/** 桩身顶点：位置 + UV + 累加法线（法线在最后统一归一化）。 */
+interface StumpVertex {
+  x: number;
+  y: number;
+  z: number;
+  u: number;
+  v: number;
+  nx: number;
+  ny: number;
+  nz: number;
 }
 
-/** 木桩侧壁基准半径（含顶部倒角）。 */
+/** 木桩侧壁基准半径（含顶部倒角与根部外扩）。 */
 function profileRadius(y: number): number {
   const bottom = -STUMP.sinkDepth;
   const span = STUMP.height + STUMP.sinkDepth;
@@ -186,6 +86,9 @@ function profileRadius(y: number): number {
     const k = Math.min(1, (y - bevelStart) / STUMP.topBevel);
     radius = STUMP.topRadius - STUMP.topBevel * (1 - k);
   }
+  // 根部外扩：靠近地面时桩身略微张开，像被树根撑开的老树桩。
+  const flare = Math.max(0, 1 - (y - bottom) / 0.16);
+  radius += flare * flare * STUMP.radius * 0.16;
   return radius;
 }
 
@@ -222,19 +125,27 @@ export function createStumpMeshData(): MeshData {
     });
   }
 
-  const accumulator = new MeshAccumulator();
+  /* --- 顶点池 ------------------------------------------------------- */
+  const vertices: StumpVertex[] = [];
+  const pushVertex = (x: number, y: number, z: number, u: number, v: number): number => {
+    vertices.push({ x, y, z, u, v, nx: 0, ny: 0, nz: 0 });
+    return vertices.length - 1;
+  };
 
-  /* --- 侧壁 + 埋入地面的底面（BARK 组） -------------------------------- */
-  accumulator.beginGroup(MATERIAL_GROUP.BARK);
-  const sideStart = accumulator.vertexCount;
-
+  /* --- 侧壁（BARK 组） ---------------------------------------------- */
   const ringY: number[] = [];
   for (let j = 0; j <= rings; j++) {
     const t = j / rings;
     ringY.push(-STUMP.sinkDepth + (STUMP.height + STUMP.sinkDepth) * t);
   }
 
-  const sideRadius: number[][] = [];
+  // 树皮贴图的平铺密度与待劈圆木保持一致，避免大桩身上纹理被拉成条纹。
+  // 树皮贴图重复次数：木桩周长比圆木大得多，重复太少会把树皮的节疤
+  // 放大成大块黑斑（看着像奶牛），这里按周长加密。
+  const barkURepeat = 4.6;
+  const barkVRepeat = 2.1;
+
+  const sideIndex: number[][] = [];
   for (let j = 0; j <= rings; j++) {
     const y = ringY[j]!;
     const row: number[] = [];
@@ -252,65 +163,28 @@ export function createStumpMeshData(): MeshData {
         const falloff = Math.exp(-(arc * arc + dy * dy) / (2 * sigma * sigma));
         radius += burl.amplitude * falloff;
       }
-      row.push(Math.max(0.05, radius));
-    }
-    sideRadius.push(row);
-  }
-
-  const sideIndex: number[][] = [];
-  for (let j = 0; j <= rings; j++) {
-    const row: number[] = [];
-    for (let i = 0; i < segments; i++) {
-      const angle = (i / segments) * Math.PI * 2;
-      const radius = sideRadius[j]![i]!;
-      const x = Math.cos(angle) * radius;
-      const z = Math.sin(angle) * radius;
-      const y = ringY[j]!;
-      row.push(accumulator.pushVertex(x, y, z, i / segments, j / rings));
+      const x = Math.cos(angle) * Math.max(0.05, radius);
+      const z = Math.sin(angle) * Math.max(0.05, radius);
+      row.push(pushVertex(x, y, z, (i / segments) * barkURepeat, (j / rings) * barkVRepeat));
     }
     sideIndex.push(row);
   }
 
-  for (let j = 0; j < rings; j++) {
-    for (let i = 0; i < segments; i++) {
-      const next = (i + 1) % segments;
-      const a = sideIndex[j]![i]!;
-      const b = sideIndex[j + 1]![i]!;
-      const c = sideIndex[j]![next]!;
-      const d = sideIndex[j + 1]![next]!;
-      accumulator.pushTriangle(a, b, c);
-      accumulator.pushTriangle(c, b, d);
-    }
-  }
-
-  // 底面（埋入土下，法线朝下）
+  /* --- 埋入地面的底面（BARK 组，法线朝下） ---------------------------- */
   const bottomY = -STUMP.sinkDepth;
-  const bottomCenter = accumulator.pushVertex(0, bottomY, 0, 0.5, 0.5);
+  const bottomCenter = pushVertex(0, bottomY, 0, 0.5, 0.5);
   const bottomRing: number[] = [];
   for (let i = 0; i < segments; i++) {
     const angle = (i / segments) * Math.PI * 2;
-    const radius = sideRadius[0]![i]!;
+    const source = vertices[sideIndex[0]![i]!]!;
     bottomRing.push(
-      accumulator.pushVertex(
-        Math.cos(angle) * radius,
-        bottomY,
-        Math.sin(angle) * radius,
-        0.5 + Math.cos(angle) * 0.5,
-        0.5 + Math.sin(angle) * 0.5,
-      ),
+      pushVertex(source.x, bottomY, source.z, 0.5 + Math.cos(angle) * 0.5, 0.5 + Math.sin(angle) * 0.5),
     );
   }
-  for (let i = 0; i < segments; i++) {
-    const next = (i + 1) % segments;
-    accumulator.pushTriangle(bottomCenter, bottomRing[i]!, bottomRing[next]!);
-  }
-  void sideStart;
 
-  /* --- 顶面（END_GRAIN 组） ------------------------------------------ */
-  accumulator.beginGroup(MATERIAL_GROUP.END_GRAIN);
-
+  /* --- 顶面（END_GRAIN 组，法线朝上） -------------------------------- */
   const topRings = 14;
-  const topCenter = accumulator.pushVertex(0, STUMP.height, 0, 0.5, 0.5);
+  const topCenter = pushVertex(0, STUMP.height, 0, 0.5, 0.5);
   const topIndex: number[][] = [];
   for (let j = 1; j <= topRings; j++) {
     const t = j / topRings;
@@ -320,36 +194,129 @@ export function createStumpMeshData(): MeshData {
       const radius = topRadiusBase * t;
       const x = Math.cos(angle) * radius;
       const z = Math.sin(angle) * radius;
-      let y = STUMP.height + STUMP.barkRelief * 0.6 * topNoise(angle, radius);
+      // 中心区域（要放圆木与两片预劈半片）保持平整，边缘才允许起伏，
+      // 否则木桩顶面会顶穿待劈原木，出现穿模。
+      const flatten = Math.min(1, radius / (topRadiusBase * 0.55));
+      let y = STUMP.height + STUMP.barkRelief * 0.6 * topNoise(angle, radius) * flatten;
       for (const burl of topBurls) {
         const dx = x - burl.x;
         const dz = z - burl.z;
         const distance = Math.hypot(dx, dz);
         const falloff = Math.exp(-(distance * distance) / (2 * burl.radius * burl.radius * 0.55));
-        y += burl.amplitude * falloff;
+        y += burl.amplitude * falloff * flatten;
       }
+      // 顶面 UV 与圆木端面同一套映射（把整张年轮贴图铺满圆盘），
+      // 否则木桩顶面只会取到贴图中心的一小块，年轮被拉成宽波浪带。
       row.push(
-        accumulator.pushVertex(x, y, z, 0.5 + x * 0.5, 0.5 + z * 0.5),
+        pushVertex(x, y, z, 0.5 + x / (2 * topRadiusBase), 0.5 + z / (2 * topRadiusBase)),
       );
     }
     topIndex.push(row);
   }
 
-  for (let i = 0; i < segments; i++) {
-    const next = (i + 1) % segments;
-    accumulator.pushTriangle(topCenter, topIndex[0]![next]!, topIndex[0]![i]!);
-  }
-  for (let j = 0; j < topRings - 1; j++) {
+  /* --- 三角形表（绕序全部朝外） -------------------------------------- */
+  const barkTriangles: number[][] = [];
+  for (let j = 0; j < rings; j++) {
+    const lower = sideIndex[j];
+    const upper = sideIndex[j + 1];
+    if (!lower || !upper) continue;
     for (let i = 0; i < segments; i++) {
       const next = (i + 1) % segments;
-      const a = topIndex[j]![i]!;
-      const b = topIndex[j]![next]!;
-      const c = topIndex[j + 1]![i]!;
-      const d = topIndex[j + 1]![next]!;
-      accumulator.pushTriangle(a, b, c);
-      accumulator.pushTriangle(b, d, c);
+      // 侧壁：下(i) → 上(i) → 下(i+1)，外法线径向朝外。
+      barkTriangles.push([lower[i]!, upper[i]!, lower[next]!]);
+      barkTriangles.push([lower[next]!, upper[i]!, upper[next]!]);
+    }
+  }
+  for (let i = 0; i < segments; i++) {
+    const next = (i + 1) % segments;
+    // 底面：法线朝下（埋入土里）。
+    barkTriangles.push([bottomCenter, bottomRing[i]!, bottomRing[next]!]);
+  }
+
+  const endGrainTriangles: number[][] = [];
+  for (let i = 0; i < segments; i++) {
+    const next = (i + 1) % segments;
+    // 顶面绕序：从 +Y 俯视时 (cos θ, sin θ) 随 θ 增大为顺时针，
+    // 故朝 +Y 的扇形必须按 θ 递减取序。
+    endGrainTriangles.push([topCenter, topIndex[0]![next]!, topIndex[0]![i]!]);
+  }
+  for (let j = 0; j < topRings - 1; j++) {
+    const inner = topIndex[j];
+    const outer = topIndex[j + 1];
+    if (!inner || !outer) continue;
+    for (let i = 0; i < segments; i++) {
+      const next = (i + 1) % segments;
+      endGrainTriangles.push([inner[i]!, inner[next]!, outer[i]!]);
+      endGrainTriangles.push([inner[next]!, outer[next]!, outer[i]!]);
     }
   }
 
-  return accumulator.finish();
+  /* --- 累加外法线（与三角形绕序一致） -------------------------------- */
+  for (const triangle of [...barkTriangles, ...endGrainTriangles]) {
+    const p0 = vertices[triangle[0]!]!;
+    const p1 = vertices[triangle[1]!]!;
+    const p2 = vertices[triangle[2]!]!;
+    const ux = p1.x - p0.x;
+    const uy = p1.y - p0.y;
+    const uz = p1.z - p0.z;
+    const vx = p2.x - p0.x;
+    const vy = p2.y - p0.y;
+    const vz = p2.z - p0.z;
+    const nx = uy * vz - uz * vy;
+    const ny = uz * vx - ux * vz;
+    const nz = ux * vy - uy * vx;
+    for (const index of triangle) {
+      const vertex = vertices[index]!;
+      vertex.nx += nx;
+      vertex.ny += ny;
+      vertex.nz += nz;
+    }
+  }
+  for (const vertex of vertices) {
+    const length = Math.hypot(vertex.nx, vertex.ny, vertex.nz);
+    if (length < 1e-9) {
+      vertex.nx = 0;
+      vertex.ny = 1;
+      vertex.nz = 0;
+    } else {
+      vertex.nx /= length;
+      vertex.ny /= length;
+      vertex.nz /= length;
+    }
+  }
+
+  /* --- 输出：BARK → END_GRAIN → HEARTWOOD 三个连续 group -------------- */
+  const builder = new MeshBuilder();
+  const emitGroup = (
+    materialIndex: MaterialGroupIndex,
+    list: readonly (readonly number[])[],
+  ): void => {
+    builder.beginGroup(materialIndex);
+    for (const triangle of list) {
+      const pool: number[] = [];
+      for (const index of triangle) {
+        const vertex = vertices[index]!;
+        pool.push(
+          builder.addVertex(
+            vertex.x,
+            vertex.y,
+            vertex.z,
+            vertex.nx,
+            vertex.ny,
+            vertex.nz,
+            vertex.u,
+            vertex.v,
+          ),
+        );
+      }
+      builder.addTriangle(pool[0]!, pool[1]!, pool[2]!);
+    }
+    builder.endGroup();
+  };
+
+  emitGroup(MATERIAL_GROUP.BARK, barkTriangles);
+  emitGroup(MATERIAL_GROUP.END_GRAIN, endGrainTriangles);
+  emitGroup(MATERIAL_GROUP.HEARTWOOD, []);
+
+  return builder.build();
 }

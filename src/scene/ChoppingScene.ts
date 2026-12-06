@@ -13,11 +13,14 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 
 import {
   advanceCampState,
-  setDivertToTimber as setDivertToTimberInState,
   toCampStateBridge,
 } from '../game/camp/campState.ts';
 import type { CampState, CampStateBridge } from '../game/camp/types.ts';
 import { createChoppingController, type ChoppingController, type CutSummary } from './chopping.ts';
+import {
+  resolveChoppingCameraFraming,
+  type ChoppingCameraFraming,
+} from './cameraFraming.ts';
 import { CAMERA, MATERIALS, PILE, STUMP } from './config.ts';
 import {
   computeChoppingHudLayout,
@@ -95,6 +98,8 @@ class ChoppingSceneImpl implements ChoppingScene {
   /** 右侧预置的 5→4→3→2→1 交错金字塔柴垛。 */
   private readonly prebuiltPile: PrebuiltPileResult;
   private readonly onPurityViolation: ((violations: readonly string[]) => void) | undefined;
+  /** 「带着木柴回篝火」回调（宿主据此切回篝火营地页）。 */
+  private readonly onReturnToCamp: ((rootsReady: number) => void) | undefined;
   /** 营地状态（与篝火页共享同一份，劈柴时火照样在烧）。 */
   private readonly campState: CampState | null;
   /** 营地只读桥（劈柴页用得上添柴 / 倒计时）。 */
@@ -110,6 +115,10 @@ class ChoppingSceneImpl implements ChoppingScene {
   private readonly hudSafeTop: number;
   /** 已上报劈柴产出的成根数量（增量上报，避免重复计数）。 */
   private reportedRoots = 0;
+  /** 最近一次应用的取景（用于判断玩家是否已手动调整过相机）。 */
+  private appliedFraming: ChoppingCameraFraming | null = null;
+  /** 最近一次应用取景时的视口宽高比。 */
+  private appliedAspect = 16 / 9;
   private disposed = false;
 
   constructor(options: ChoppingSceneOptions) {
@@ -150,8 +159,11 @@ class ChoppingSceneImpl implements ChoppingScene {
 
     /* --- 场景 / 相机 / 控制器 -------------------------------------------- */
     this.scene = options.scene ?? new THREE.Scene();
-    this.scene.background = new THREE.Color(0x8ea7bb);
-    this.scene.fog = new THREE.Fog(0x8ea7bb, 9, 30);
+    // 背景与雾：林间空地高俯角下看不到天空，远处只能看见林子。
+    // 用一层「暗林雾」把远处针叶林压成柔和的深色剪影，
+    // 避免背景变成一堵平铺的亮绿色板（也顺手干掉了空旷地平线）。
+    this.scene.background = new THREE.Color(0x23291c);
+    this.scene.fog = new THREE.Fog(0x23291c, 4.2, 13.5);
 
     this.camera = new THREE.PerspectiveCamera(
       CAMERA.fov,
@@ -159,11 +171,8 @@ class ChoppingSceneImpl implements ChoppingScene {
       CAMERA.near,
       CAMERA.far,
     );
-    this.camera.position.set(CAMERA.position.x, CAMERA.position.y, CAMERA.position.z);
-    this.camera.lookAt(CAMERA.target.x, CAMERA.target.y, CAMERA.target.z);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
-    this.controls.target.set(CAMERA.target.x, CAMERA.target.y, CAMERA.target.z);
     this.controls.enableDamping = true;
     this.controls.dampingFactor = CAMERA.dampingFactor;
     this.controls.enablePan = false;
@@ -174,6 +183,7 @@ class ChoppingSceneImpl implements ChoppingScene {
     this.controls.maxPolarAngle = CAMERA.maxPolarAngle;
     this.controls.minDistance = CAMERA.minDistance;
     this.controls.maxDistance = CAMERA.maxDistance;
+    this.applyCameraFraming(16 / 9);
     this.controls.update();
 
     /* --- 贴图 / 材质 / 环境 ---------------------------------------------- */
@@ -247,6 +257,7 @@ class ChoppingSceneImpl implements ChoppingScene {
     });
 
     this.onPurityViolation = options.onPurityViolation;
+    this.onReturnToCamp = options.onReturnToCamp;
 
     /* --- HUD -------------------------------------------------------------- */
     this.hud =
@@ -335,22 +346,23 @@ class ChoppingSceneImpl implements ChoppingScene {
   /**
    * 处理劈柴页 HUD 的点击。
    *
-   * 命中「添柴加火」→ 从备柴垛取一根柴加火（按钮上标着单根延寿秒数）；
+   * 劈柴页顶栏只有一个可点动作：「带着木柴回篝火（+N 根）」——
+   * 命中后先把成根的柴收进柴垛，再把「该回营地了」这件事抛给宿主。
    * 命中返回 true，调用方就不再往下派发给劈砍控制器。
    */
   private handleHudPointerDown(localX: number, localY: number): boolean {
     const layout = this.hudLayout;
-    const bridge = this.campBridge;
-    if (layout === null || bridge === null) return false;
+    const state = this.campState;
+    if (layout === null || state === null) return false;
 
-    const model = buildChoppingHudModel(this.campState as CampState);
-    const action = hitChoppingHudAction(layout, localX, localY, model.addFuelEnabled);
-    if (action === 'toggleDivert') {
-      setDivertToTimberInState(this.campState as CampState, !model.divertEnabled);
-      return true;
-    }
-    if (action !== 'addFuel') return false;
-    bridge.addFuel();
+    const rootsReady = this.controller.readyRootCount;
+    const model = buildChoppingHudModel(state, rootsReady);
+    const action = hitChoppingHudAction(layout, localX, localY, model.returnEnabled);
+    if (action !== 'returnToCamp') return false;
+
+    // 先收工（成根的柴分批码进金字塔柴垛），再通知宿主切回篝火页。
+    this.controller.requestReturnToCamp();
+    this.onReturnToCamp?.(rootsReady);
     return true;
   }
 
@@ -431,7 +443,7 @@ class ChoppingSceneImpl implements ChoppingScene {
       if (ratio !== 1 && typeof ctx.scale === 'function') {
         ctx.scale(ratio, ratio);
       }
-      paintChoppingHud(ctx, layout, buildChoppingHudModel(state));
+      paintChoppingHud(ctx, layout, buildChoppingHudModel(state, this.controller.readyRootCount));
     } finally {
       ctx.restore();
     }
@@ -460,6 +472,40 @@ class ChoppingSceneImpl implements ChoppingScene {
     return overlay;
   }
 
+  /**
+   * 按视口宽高比应用取景。
+   *
+   * 横屏：焦点压在木桩与待劈原木之间，40° 高俯角近景，柴垛退到右后方。
+   * 竖屏：拉远 + 抬高焦点 + 放宽视场，保证柴垛在右后方完整可见。
+   */
+  private applyCameraFraming(aspect: number): void {
+    const framing = resolveChoppingCameraFraming(aspect);
+    this.camera.fov = framing.fov;
+    this.camera.position.set(framing.position.x, framing.position.y, framing.position.z);
+    this.camera.lookAt(framing.target.x, framing.target.y, framing.target.z);
+    this.camera.updateProjectionMatrix();
+    this.controls.target.set(framing.target.x, framing.target.y, framing.target.z);
+    this.appliedFraming = framing;
+    this.appliedAspect = aspect;
+  }
+
+  /** 玩家是否已经手动拖动过相机（拖动后不再自动重排构图）。 */
+  private isFramingIntact(): boolean {
+    const framing = this.appliedFraming;
+    if (framing === null) return false;
+    const position = this.camera.position;
+    const target = this.controls.target;
+    const same = (a: number, b: number): boolean => Math.abs(a - b) < 1e-4;
+    return (
+      same(position.x, framing.position.x) &&
+      same(position.y, framing.position.y) &&
+      same(position.z, framing.position.z) &&
+      same(target.x, framing.target.x) &&
+      same(target.y, framing.target.y) &&
+      same(target.z, framing.target.z)
+    );
+  }
+
   public resize(width?: number, height?: number): void {
     const element = this.renderer.domElement;
     const container = this.container;
@@ -480,6 +526,13 @@ class ChoppingSceneImpl implements ChoppingScene {
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+
+    // 构图随画幅走：玩家没动过相机时始终按当前宽高比重排；
+    // 玩家已经手动拖过相机时，只有画幅比例真的变了才重排（避免打断操作）。
+    const aspectChanged = Math.abs(w / h - this.appliedAspect) > 0.05 * this.appliedAspect;
+    if (this.isFramingIntact() || aspectChanged) {
+      this.applyCameraFraming(w / h);
+    }
 
     // HUD 覆盖层：浏览器自建的画布按设备像素比放大，保证文字不发虚。
     if (this.hudOverlay !== null) {

@@ -425,6 +425,10 @@ class CampfireSceneImpl implements CampfireScene {
       case 'toggleZen':
         this.setZenMode(!this.campData.zenMode);
         return true;
+      case 'toggleDivert':
+        // 劈柴页只专注劈柴，木料分流开关挪到了营地页的按钮行。
+        this.setDivertToTimber(!this.campData.divertToTimber);
+        return true;
       case 'petFox':
         return this.petFox();
       default:

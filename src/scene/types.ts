@@ -103,6 +103,10 @@ export interface MaterialLibrary {
   readonly sawdust: MeshStandardMaterial;
   readonly leafLitter: MeshStandardMaterial;
   readonly foliage: MeshStandardMaterial;
+  /** 远景针叶林材质（空气透视用）。 */
+  readonly foliageFar: MeshStandardMaterial;
+  /** 地面散落柴根：风化发暗的旧木材质。 */
+  readonly woodDebris: MeshStandardMaterial;
   /** 统一设置环境贴图与强度。 */
   applyEnvironment(envMap: Texture, intensity?: number): void;
   dispose(): void;
@@ -338,6 +342,13 @@ export interface ChoppingSceneOptions {
   readonly camp?: CampState;
   /** 状态变化回调。 */
   readonly onPhaseChange?: (phase: ChoppingScenePhase) => void;
+  /**
+   * 「带着木柴回篝火」按钮回调（参数为本次要带回营地的成根木柴数量）。
+   *
+   * 劈柴页只负责把柴备好；什么时候切回篝火营地页由宿主决定，
+   * 所以这里只抛事件，不自己换场景。
+   */
+  readonly onReturnToCamp?: (rootsReady: number) => void;
   /** 场景纯净校验回调：返回 false 表示发现违规对象。 */
   readonly onPurityViolation?: (violations: readonly string[]) => void;
   /**

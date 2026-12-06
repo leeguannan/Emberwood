@@ -77,7 +77,11 @@ evaluateWeakSpotAlignment(aimNormal, weakSpotAngle, toleranceDeg = 16);
 
 ![ChoppingScene 初始构图](docs/chopping-scene-initial.png)
 
-*初始构图：左侧根瘤大木桩（圆木 + 两块预劈木片）、木屑池、地面散落柴根，右侧 5→4→3→2→1 交错金字塔柴垛；背景为林间空地与树冠斑驳光影。*
+*初始构图（约 38° 高俯角近景特写）：画面中心是根瘤大木桩与待劈原木，两侧是预劈好的两片半圆木；右后方是 5→4→3→2→1 交错金字塔柴垛；背景是压进暗林雾里的针叶林带，地面为带苔藓渐变与树冠斑驳光影的林地草坪。*
+
+同一套取景在 9:16 竖屏下自动拉远、抬高焦点并放宽视场，保证木桩居中偏下、柴垛完整入画：
+
+![劈柴页竖屏构图](docs/chopping-scene-portrait.png)
 
 ### 模块地图
 
@@ -89,7 +93,8 @@ evaluateWeakSpotAlignment(aimNormal, weakSpotAngle, toleranceDeg = 16);
 | `src/scene/types.ts` | 层间接口契约（`PbrTextureSet` / `MaterialLibrary` / `EnvironmentResult` / `PileStacker` / `StumpPiece` / `ChoppingScene`） |
 | `src/scene/textures.ts` | KTX2 加载管线 + 纯 TS 程序化贴图兜底（树皮 / 年轮 / 丝状心材 / 土壤 / 树冠 cookie） |
 | `src/scene/materials.ts` | 三套木料 PBR 材质（树皮 / 年轮 / 丝状心材）+ 地面 / 木屑 / 落叶 / 树冠 |
-| `src/scene/environment.ts` | 林间空地、森林环带、木屑池、地面散落柴根、三灯（sun / hemi / canopy spot）+ RoomEnvironment PMREM |
+| `src/scene/environment.ts` | 林间空地、多层针叶松/云杉林带、苔藓渐变草坪、树冠 cookie 树影、贴桩木屑薄层与散落木片、地面散落柴根、三灯（sun / hemi / canopy spot）+ RoomEnvironment PMREM |
+| `src/scene/cameraFraming.ts` | 劈柴页取景求解：横竖屏混合（`resolvePortraitBlend`）、相机位置/注视点/视场（`resolveChoppingCameraFraming`）、关键锚点是否入画（`isWithinFraming`） |
 | `src/scene/logGeometry.ts` | 程序化圆木 `MeshData`（侧壁树皮 + 上下年轮端面） |
 | `src/scene/rootGeometry.ts` | 劈成柴根后的几何体（八边形断面：2 片树皮 + 2 片心材切面 + 4 倒角） |
 | `src/scene/stumpGeometry.ts` | 根瘤大木桩 `MeshData`（树皮侧壁 + 顶面年轮 + 侧瘤 / 顶瘤） |
@@ -123,6 +128,7 @@ evaluateWeakSpotAlignment(aimNormal, weakSpotAngle, toleranceDeg = 16);
 - 加载策略：每套内部并发四张，**四张全成功才算该套烘焙成功**（否则整套释放并回落到程序化贴图）；`TextureLibrary.usingBakedKtx2` 为 true 表示四套全部来自烘焙资产。KTX2 需要在 `renderer.init()` 之后加载转码器（`three/examples/jsm/libs/basis/`）。
 - 程序化兜底为**纯 TS（零 DOM）** `Uint8Array` / `DataTexture`：树皮纵向纤维沟槽、年轮偏心同心环、丝状心材条纹、斑驳土壤；法线用 Sobel 差分，AO 用大半径模糊差值。
 - 灯光：太阳平行光（2048² 阴影 + PCFSoft）、半球光、以及带 **`SpotLight.map` 树冠斑驳光影（Canopy Light Cookie）** 的顶光；`RoomEnvironment` 经 `PMREMGenerator` 生成 `scene.environment`，木料材质 `envMapIntensity = 0.72`。
+- **高俯角取景（约 38°）与暗林雾**：高俯角下画面上缘只够看到离地约 1m 的林下层，远树永远看不到，所以林线必须压到 3~4m 并用「暗林雾」（`Fog(0x23291c, 4.2, 13.5)`）把远处针叶林压成柔和剪影——否则背景会退化成一堵平铺的亮绿色板。
 
 ### 场景纯净红线
 
@@ -131,7 +137,7 @@ evaluateWeakSpotAlignment(aimNormal, weakSpotAngle, toleranceDeg = 16);
 ### 已知边界（如实说明）
 
 - **摄影测量烘焙资产不在仓库内**：本仓实现的是「KTX2 加载管线 + 程序化兜底 + 完整 PBR 通道」，Blender 高模烘焙的二进制资产需按上表命名放入 `assets/ktx2/` 才会被采用（`usingBakedKtx2` 变为 true）。当前画面为程序化贴图 + 低模森林，**尚未达到摄影测量级观感**。
-- 树冠/树干为低模几何 + 平滑着色，轮廓仍是程式化；`materials.ts` 的树冠与森林色板为占位色。
+- 林带为低模针叶几何（多层锥体 + 平直着色）+ 逐顶点色偏，轮廓仍是程式化；`materials.ts` 的树冠与森林色板仍是占位色。
 - `meshSlicer` 自带的 `metrics.volumeRatio` 是多面体近似（实测误差约 1%），场景层的就绪判定改用 `math/volume.ts` 的精确有符号体积。
 
 ### 验收命令
@@ -285,9 +291,9 @@ pnpm run typecheck:all   # 四层 tsc 零错误（root / scene / scene:test / we
 ### 验收命令
 
 ```bash
-pnpm test                    # 604 例（game/camp + scene/campfire + 既有模块）
+pnpm test                    # 609 例（game/camp + scene/campfire + scene 几何 + 既有模块）
 pnpm run typecheck:all       # 五层 tsc：root / scene / scene:test / wechat / wechat:test
-node scripts/verify-camp.mjs # 20 条无头闭环断言：添柴/分流/建造/禅意/煮茶/轻抚/劈柴页/分流开关
+node scripts/verify-camp.mjs # 21 条无头闭环断言：添柴/分流/建造/禅意/煮茶/轻抚/劈柴页回营/营地页分流
 ```
 
 `verify-camp.mjs` 在无头浏览器里加载**真实的** `CampfireScene` / `ChoppingScene`，用真实指针坐标点 HUD 与 3D 陈设，再把状态变化读回来逐条判定——截图只能证明画面长什么样，证明不了点了真会发生事。
@@ -300,7 +306,8 @@ node scripts/verify-camp.mjs # 20 条无头闭环断言：添柴/分流/建造/�
 | ![木屋阶段 2 暖檐避雪木棚](docs/campfire-scene-stage2.png) | 阶段 2：斜顶杉木棚（檐口覆雪、外露椽头） |
 | ![木屋阶段 3 暖光北欧小木屋](docs/campfire-scene-stage3.png) | 阶段 3：原木墙 + 木门 + 暖黄小窗 + 檐灯 |
 | ![雪狐访客](docs/campfire-scene-fox.png) | 雪狐蹲在火边打盹（状态行提示「雪狐在访」） |
-| ![劈柴页倒计时条](docs/chopping-scene-hud.png) | 劈柴页顶部「距熄灭 MM:SS」进度条 +「添柴 +32s」按钮 |
+| ![劈柴页倒计时条](docs/chopping-scene-hud.png) | 劈柴页顶部只留「距熄灭 MM:SS」进度条 +「带着木柴回篝火（+N 根）」按钮（添柴与木材分流只在篝火营地页） |
+| ![劈柴页竖屏构图](docs/chopping-scene-portrait.png) | 9:16 竖屏（390×844）：木桩居中偏下，柴垛在右后方完整可见 |
 
 均由 `node scripts/render-camp.mjs`（本机 Chrome 无头 SwiftShader）取帧，**用于回归对照与自检**，不等于真机 GPU 的最终观感。
 

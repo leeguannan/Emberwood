@@ -89,7 +89,12 @@ export function createLogMeshData(
       const cx = Math.cos(theta);
       const cz = Math.sin(theta);
       const bump = fbm(cx * 5.5 + 11.3, cz * 5.5 + y * 9.1) - 0.5;
-      const r = radius + bump * LOG.barkRelief;
+      // 上下两端环不做树皮起伏：它们必须与端面外环严格重合，圆木才是水密的。
+      // 水密是 sliceLogMeshByPlane 能把切面闭合成环、正确封盖心材切面的前提；
+      // 一旦两端环与端面外环错位，切面环就永远闭不上，劈出来的半片会「透」，
+      // 只剩悬空薄饼与一条黑色竖条。
+      const taper = Math.sin(Math.PI * v);
+      const r = radius + bump * LOG.barkRelief * taper;
       row.push(builder.addVertex(r * cx, y, r * cz, cx, 0, cz, u, v));
     }
     wallGrid.push(row);
@@ -139,13 +144,15 @@ function addEndGrainCap(
   const grid: number[][] = [];
   for (let r = 1; r <= rings; r += 1) {
     const row: number[] = [];
-    const ringRadius = (r / rings) * radius;
+    const t = r / rings;
+    const ringRadius = t * radius;
     for (let i = 0; i <= radial; i += 1) {
       const theta = (i / radial) * Math.PI * 2;
       const cx = Math.cos(theta);
       const cz = Math.sin(theta);
-      // 端面略有起伏，避免完全平整的镜面。
-      const bump = (fbm(cx * 3.1 + 5.7, cz * 3.1 + y * 4.3) - 0.5) * radius * 0.06;
+      // 端面略有起伏，避免完全平整的镜面；起伏在最外圈收敛到 0，
+      // 因此最外圈半径恰为 radius，与侧壁端部环完全重合（保证圆木水密）。
+      const bump = (fbm(cx * 3.1 + 5.7, cz * 3.1 + y * 4.3) - 0.5) * radius * 0.06 * (1 - t);
       const x = (ringRadius + bump) * cx;
       const z = (ringRadius + bump) * cz;
       row.push(
@@ -168,8 +175,10 @@ function addEndGrainCap(
     const b = grid[0]?.[i];
     const c = grid[0]?.[i + 1];
     if (b === undefined || c === undefined) continue;
-    if (facing > 0) builder.addTriangle(center, b, c);
-    else builder.addTriangle(center, c, b);
+    // 端面绕序：+Y 俯视时 (cos θ, sin θ) 随 θ 增大为顺时针，
+    // 故朝 +Y 的扇形必须按 θ 递减取序 (center, c, b)，朝 -Y 则取 (center, b, c)。
+    if (facing > 0) builder.addTriangle(center, c, b);
+    else builder.addTriangle(center, b, c);
   }
 
   for (let r = 0; r < grid.length - 1; r += 1) {

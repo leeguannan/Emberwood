@@ -537,15 +537,23 @@ function buildHeartwoodMaps(params: SetBuildParams): ProceduralMaps {
     const v = y / size;
     for (let x = 0; x < size; x += 1) {
       const u = x / size;
-      const fiber = fbmPeriodic(u * 3, v * 32, seed, 3, 3, 32);
+      // 纤维沿 V 方向（竖直）延伸：纵向劈开的切面上，木纹是顺着木轴的丝缕，
+      // 若按 U 排列会变成横向条纹，视觉上读成一块平板而不是劈开的木头。
+      const fiber = fbmPeriodic(u * 30, v * 3, seed, 3, 30, 3);
+      // 更细的丝缕叠加，制造纵深。
+      const fine = fbmPeriodic(u * 90, v * 4, seed + 31, 2, 90, 4);
+      // 顺纹的深色劈口裂纹：劈柴常沿髓心纵向裂开。
+      const raw = fbmPeriodic(u * 14, v * 2, seed + 61, 2, 14, 2);
+      const check = Math.pow(Math.max(0, raw - 0.6) / 0.4, 2);
       const blotch = fbmPeriodic(u * 5, v * 5, seed + 17, 2, 5, 5);
-      const h = clamp01(fiber * 0.74 + blotch * 0.26);
+      const h = clamp01(fiber * 0.54 + fine * 0.22 + blotch * 0.24);
       const index = y * size + x;
       height[index] = h;
 
-      const shade = 0.8 + 0.34 * h;
-      const tone = shade * (0.94 + 0.12 * blotch);
-      writeRgba(albedo, index, 0.88 * tone, 0.78 * tone, 0.57 * tone);
+      // 暖奶油色：不能过亮，否则在日光下会被打爆成一张白纸片。
+      const shade = 0.72 + 0.42 * h;
+      const tone = shade * (0.92 + 0.14 * blotch) * (1 - 0.45 * check);
+      writeRgba(albedo, index, 0.74 * tone, 0.62 * tone, 0.42 * tone);
     }
   }
   return assembleMaps(params, height, albedo, (u, v, h) => 0.82 + 0.18 * (1 - h));
@@ -571,11 +579,12 @@ function buildGroundMaps(params: SetBuildParams): ProceduralMaps {
     [0.46, 0.37, 0.23],
   ];
   const random = mulberry32(seed);
-  const litterCount = 700;
+  // 碎屑数量要克制：铺得太密会在地面上读成一片橙色噪点。
+  const litterCount = 320;
   for (let i = 0; i < litterCount; i += 1) {
     const cx = random() * size;
     const cy = random() * size;
-    const radius = 2 + random() * 4.5;
+    const radius = 2.4 + random() * 4.2;
     const palette = litterPalette[Math.floor(random() * litterPalette.length) % litterPalette.length];
     const x0 = Math.max(0, Math.floor(cx - radius));
     const x1 = Math.min(size - 1, Math.ceil(cx + radius));
@@ -606,20 +615,30 @@ function buildGroundMaps(params: SetBuildParams): ProceduralMaps {
       const index = y * size + x;
       const soil = fbmPeriodic(u * 7, v * 7, seed, 4, 7, 7);
       const grain = fbmPeriodic(u * 40, v * 40, seed + 5, 2, 40, 40);
-      const moss = smoothstep(0.58, 0.8, fbmPeriodic(u * 4, v * 4, seed + 31, 3, 4, 4));
+      // 苔藓只出现在低频块状处且强度压低：过强的绿会读成"地上的藻斑"。
+      const moss = smoothstep(0.54, 0.82, fbmPeriodic(u * 4, v * 4, seed + 31, 3, 4, 4));
+      // 草皮分两个尺度铺开：中尺度成片 + 细尺度成簇，避免整片死平。
+      const lawn = smoothstep(0.4, 0.76, fbmPeriodic(u * 9, v * 9, seed + 97, 3, 9, 9));
+      const blade = smoothstep(0.3, 0.7, fbmPeriodic(u * 26, v * 26, seed + 53, 2, 26, 26));
       const litter = litterAmount[index];
-      const h = clamp01(soil * 0.68 + grain * 0.24 + litter * 0.22);
+      const h = clamp01(soil * 0.62 + grain * 0.26 + litter * 0.22);
       height[index] = h;
 
-      const shade = 0.72 + 0.5 * h;
-      let r = 0.25 * shade;
-      let g = 0.2 * shade;
-      let b = 0.14 * shade;
-      // 苔藓斑块：偏冷的绿褐色。
-      r += (0.2 * shade - r) * moss * 0.75;
-      g += (0.27 * shade - g) * moss * 0.75;
-      b += (0.14 * shade - b) * moss * 0.75;
-      // 落叶碎屑：直接混入碎屑颜色。
+      const shade = 0.74 + 0.46 * h;
+      // 底色：温暖的腐殖土（暖褐）。
+      let r = 0.3 * shade;
+      let g = 0.245 * shade;
+      let b = 0.165 * shade;
+      // 草皮：低饱和暖绿，不做荧光绿。
+      const grass = Math.max(lawn * 0.68, blade * 0.5);
+      r += (0.225 * shade - r) * grass;
+      g += (0.3 * shade - g) * grass;
+      b += (0.14 * shade - b) * grass;
+      // 苔藓：冷调深绿，低强度。
+      r += (0.14 * shade - r) * moss * 0.5;
+      g += (0.225 * shade - g) * moss * 0.5;
+      b += (0.115 * shade - b) * moss * 0.5;
+      // 针叶落叶碎屑：直接混入碎屑颜色。
       r += (litterColor[index * 3] / 255 - r) * litter;
       g += (litterColor[index * 3 + 1] / 255 - g) * litter;
       b += (litterColor[index * 3 + 2] / 255 - b) * litter;

@@ -181,6 +181,8 @@ export interface CutSummary {
 export interface ChoppingController {
   readonly phase: ChoppingScenePhase;
   readonly pieces: readonly StumpPiece[];
+  /** 还能带回营地的成根木柴数量。 */
+  readonly readyRootCount: number;
   /** 当前刀面法线（水平单位向量，由相机指向目标）。 */
   readonly aimNormalLocal: THREE.Vector3;
   /** 当前悬停的木片 id（无悬停为 null）。 */
@@ -326,6 +328,18 @@ class ChoppingControllerImpl implements ChoppingController {
 
   get pieces(): readonly StumpPiece[] {
     return this.pieceList.filter((piece) => piece.state !== 'abandoned');
+  }
+
+  /**
+   * 还能带回营地的成根木柴数量。
+   *
+   * 已经飞进柴垛的（`stacking`）和返回时被丢弃的（`abandoned`）都不算，
+   * 这个数会写进劈柴页的「带着木柴回篝火（+N 根）」按钮。
+   */
+  get readyRootCount(): number {
+    return this.pieceList.filter(
+      (piece) => piece.readyForPile && piece.state !== 'stacking' && piece.state !== 'abandoned',
+    ).length;
   }
 
   get aimNormalLocal(): THREE.Vector3 {

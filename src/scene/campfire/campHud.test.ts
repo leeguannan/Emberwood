@@ -595,17 +595,34 @@ describe('computeChoppingHudLayout / paintChoppingHud', () => {
     assert.ok(layout.text.y >= 0);
   });
 
-  it('绘制倒计时文本与添柴时长', () => {
+  it('劈柴页顶栏只有倒计时与回营按钮，没有添柴与分流', () => {
+    const layout2 = computeChoppingHudLayout({ width: 375, height: 667, safeTop: 44 });
+    assert.equal(
+      (layout2 as unknown as { addFuel?: unknown }).addFuel,
+      undefined,
+      '劈柴页顶栏不应再有添柴按钮',
+    );
+    assert.equal(
+      (layout2 as unknown as { divert?: unknown }).divert,
+      undefined,
+      '劈柴页顶栏不应再有木材分流开关',
+    );
+  });
+
+  it('绘制倒计时文本与回营按钮文案', () => {
     const ctx = new FakeCanvas2D();
     paintChoppingHud(ctx, layout, {
       countdownText: '01:20',
       countdownUrgent: false,
       ember: false,
-      fuelExtensionText: '+32s',
+      returnLabel: '带着木柴回篝火（+3 根）',
+      returnEnabled: true,
     });
     const all = ctx.texts.map((entry) => entry.text).join('\n');
     assert.ok(all.includes('01:20'), `倒计时缺失：${all}`);
-    assert.ok(all.includes('+32s'), `添柴时长缺失：${all}`);
+    assert.ok(all.includes('带着木柴回篝火'), `回营按钮文案缺失：${all}`);
+    assert.ok(!all.includes('添柴'), `劈柴页不该出现添柴文案：${all}`);
+    assert.ok(!all.includes('木材→'), `劈柴页不该出现木材分流文案：${all}`);
   });
 
   it('余烬态文案带「余烬缓燃」', () => {
@@ -614,84 +631,56 @@ describe('computeChoppingHudLayout / paintChoppingHud', () => {
       countdownText: '00:40',
       countdownUrgent: true,
       ember: true,
-      fuelExtensionText: '',
+      returnLabel: '带着木柴回篝火（+0 根）',
+      returnEnabled: true,
     });
     const all = ctx.texts.map((entry) => entry.text).join('\n');
     assert.ok(all.includes('余烬缓燃'), `余烬文案缺失：${all}`);
   });
 
-  it('添柴按钮命中，倒计时文字本身不命中', () => {
-    const middleY = layout.text.y + layout.text.height / 2;
+  it('回营按钮命中，倒计时文字本身不命中', () => {
+    const middleY = layout.returnButton.y + layout.returnButton.height / 2;
     assert.equal(
-      hitChoppingHudAction(layout, layout.addFuel.x + 4, middleY),
-      'addFuel',
+      hitChoppingHudAction(layout, layout.returnButton.x + 4, middleY),
+      'returnToCamp',
     );
     assert.equal(hitChoppingHudAction(layout, layout.text.x + 2, middleY), null);
-    assert.equal(hitChoppingHudAction(layout, layout.addFuel.x + 4, layout.bar.y + 40), null);
-  });
-
-  it('没有柴可添时添柴按钮不可命中', () => {
-    const middleY = layout.text.y + layout.text.height / 2;
     assert.equal(
-      hitChoppingHudAction(layout, layout.addFuel.x + 4, middleY, false),
+      hitChoppingHudAction(layout, layout.returnButton.x + 4, layout.bar.y + 40),
       null,
     );
   });
 
-  it('木料分流开关独立成格，不与倒计时文字或添柴按钮重叠', () => {
-    assert.ok(layout.divert.width > 0);
-    assert.ok(layout.divert.x + layout.divert.width <= layout.addFuel.x, '分流按钮应在添柴按钮左边');
-    assert.ok(
-      layout.text.x + layout.text.width <= layout.divert.x,
-      '倒计时文字不应压到分流按钮',
-    );
-    assert.ok(layout.divert.y >= 0);
-  });
-
-  it('点分流开关返回 toggleDivert', () => {
-    const middleY = layout.divert.y + layout.divert.height / 2;
+  it('已经收工（按钮禁用）时回营按钮不可命中', () => {
+    const middleY = layout.returnButton.y + layout.returnButton.height / 2;
     assert.equal(
-      hitChoppingHudAction(layout, layout.divert.x + 4, middleY),
-      'toggleDivert',
-    );
-    // 分流开关永远可点（它是开关，不是资源消耗）。
-    assert.equal(
-      hitChoppingHudAction(layout, layout.divert.x + 4, middleY, false),
-      'toggleDivert',
+      hitChoppingHudAction(layout, layout.returnButton.x + 4, middleY, false),
+      null,
     );
   });
 
-  it('分流开关文案画在按钮上', () => {
-    const ctx = new FakeCanvas2D();
-    paintChoppingHud(ctx, layout, {
-      countdownText: '01:20',
-      countdownUrgent: false,
-      ember: false,
-      fuelExtensionText: '+32s',
-      divertLabel: '木材→建材',
-      divertEnabled: true,
-    });
-    const all = ctx.texts.map((entry) => entry.text).join('\n');
-    assert.ok(all.includes('木材→建材'), `分流文案缺失：${all}`);
-  });
-
-  it('添柴按钮与倒计时文字不重叠', () => {
+  it('回营按钮与倒计时文字不重叠', () => {
+    assert.ok(layout.returnButton.width > 0);
     assert.ok(
-      layout.addFuel.x >= layout.text.x + layout.text.width,
-      `按钮不应压住倒计时：text=${layout.text.x}+${layout.text.width}, button=${layout.addFuel.x}`,
+      layout.returnButton.x >= layout.text.x + layout.text.width,
+      `回营按钮不应压住倒计时：text=${layout.text.x}+${layout.text.width}, button=${layout.returnButton.x}`,
     );
-    assert.ok(layout.addFuel.x + layout.addFuel.width <= 375, '按钮不应越出右边界');
+    assert.ok(
+      layout.returnButton.x + layout.returnButton.width <= 375,
+      '回营按钮不应越出右边界',
+    );
+    assert.ok(layout.returnButton.y >= 0);
   });
 
   it('安全区为 0 时全部元素仍在画布内（不能被上沿切掉）', () => {
     const noSafe = computeChoppingHudLayout({ width: 1440, height: 810, safeTop: 0 });
     assert.ok(noSafe.text.y >= 0, `倒计时文字被切：y=${noSafe.text.y}`);
-    assert.ok(noSafe.addFuel.y >= 0, `添柴按钮被切：y=${noSafe.addFuel.y}`);
+    assert.ok(noSafe.returnButton.y >= 0, `回营按钮被切：y=${noSafe.returnButton.y}`);
     assert.ok(noSafe.bar.y >= 0, `进度条被切：y=${noSafe.bar.y}`);
     assert.ok(
       noSafe.text.y + noSafe.text.height <= noSafe.bar.y,
       '倒计时文字仍应在条的上方',
     );
-    assert.ok(noSafe.addFuel.y + noSafe.addFuel.height <= noSafe.bar.y);
+    assert.ok(noSafe.returnButton.y + noSafe.returnButton.height <= noSafe.bar.y);
   });
 });

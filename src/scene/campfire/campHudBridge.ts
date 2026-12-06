@@ -109,6 +109,7 @@ export function buildCampHudButtons(state: CampState): CampHudButton[] {
     brewTea: '煮茶',
     brewPotato: '烤红薯',
     toggleZen: state.zenMode ? '禅意·开' : '禅意',
+    toggleDivert: formatDivertLabel(state.divertToTimber),
   };
 
   const enabled: Record<string, boolean> = {
@@ -118,6 +119,7 @@ export function buildCampHudButtons(state: CampState): CampHudButton[] {
     brewTea: brewIdle && brewReady,
     brewPotato: brewIdle && brewReady,
     toggleZen: true,
+    toggleDivert: true,
   };
 
   return [
@@ -127,6 +129,7 @@ export function buildCampHudButtons(state: CampState): CampHudButton[] {
     { action: 'brewTea', rect: { x: 0, y: 0, width: 0, height: 0 }, label: labels['brewTea'] ?? '煮茶', enabled: enabled['brewTea'] ?? false, accent: 'calm' },
     { action: 'brewPotato', rect: { x: 0, y: 0, width: 0, height: 0 }, label: labels['brewPotato'] ?? '烤红薯', enabled: enabled['brewPotato'] ?? false, accent: 'calm' },
     { action: 'toggleZen', rect: { x: 0, y: 0, width: 0, height: 0 }, label: labels['toggleZen'] ?? '禅意', enabled: enabled['toggleZen'] ?? false, accent: 'calm' },
+    { action: 'toggleDivert', rect: { x: 0, y: 0, width: 0, height: 0 }, label: labels['toggleDivert'] ?? '→柴垛', enabled: enabled['toggleDivert'] ?? false, accent: state.divertToTimber ? 'calm' : 'warm' },
   ];
 }
 
@@ -153,23 +156,32 @@ export function buildCampHudModel(state: CampState): CampHudModel {
   };
 }
 
-/** 劈柴页顶部倒计时条用的模型（比营地页少得多）。 */
+/**
+ * 劈柴页顶部倒计时条用的模型（比营地页少得多）。
+ *
+ * 劈柴页只关心两件事：**火还剩多久**、**劈好的柴什么时候带走**。
+ * 添柴与木材分流属于篝火营地页的日常操作，不放进这里。
+ */
 export interface ChoppingHudModel {
   readonly countdownText: string;
   readonly countdownUrgent: boolean;
   readonly ember: boolean;
-  readonly fuelExtensionText: string;
-  /** 添柴按钮是否可点（没柴 / 火已满时为 false）。 */
-  readonly addFuelEnabled: boolean;
-  /** 木料分流开关文案：写清新劈出来的柴当前进哪儿。 */
-  readonly divertLabel: string;
-  /** 木料分流是否已切到「进建材库」。 */
-  readonly divertEnabled: boolean;
+  /** 回营按钮文案（带成根数量，例如「带着木柴回篝火（+3 根）」）。 */
+  readonly returnLabel: string;
+  /** 回营按钮是否可点（已经在码垛 / 已收工时为 false）。 */
+  readonly returnEnabled: boolean;
+}
+
+/**
+ * 回营按钮的文案：把成根数量写进括号，玩家一眼知道这一趟能带走几根。
+ */
+export function formatReturnLabel(rootsReady: number): string {
+  return `带着木柴回篝火（+${Math.max(0, Math.floor(rootsReady))} 根）`;
 }
 
 /** 木料分流开关的文案：柴进柴垛，还是直接进建材库。 */
 export function formatDivertLabel(divertToTimber: boolean): string {
-  return divertToTimber ? '木材→建材' : '木材→柴垛';
+  return divertToTimber ? '→建材' : '→柴垛';
 }
 
 /** 劈柴页模型的数据来源：完整状态或只读桥都满足。 */
@@ -182,28 +194,26 @@ export interface ChoppingHudSource {
 }
 
 /** 由完整营地状态生成劈柴页 HUD 模型。 */
-export function buildChoppingHudModel(state: CampState): ChoppingHudModel {
+export function buildChoppingHudModel(state: CampState, rootsReady = 0): ChoppingHudModel {
   return {
     countdownText: formatCountdownFromSeconds(estimateFireRemainingSec(state)),
     countdownUrgent: isCountdownUrgentFromSeconds(estimateFireRemainingSec(state)),
     ember: inEmberState(state),
-    fuelExtensionText: formatFuelExtension(state),
-    addFuelEnabled: state.woodStack > 0 && state.fireRatio < 1,
-    divertLabel: formatDivertLabel(state.divertToTimber),
-    divertEnabled: state.divertToTimber,
+    returnLabel: formatReturnLabel(rootsReady),
+    returnEnabled: true,
   };
 }
 
 /** 由只读桥生成劈柴页 HUD 模型（劈柴场景只持有桥时用）。 */
-export function buildChoppingHudModelFromBridge(bridge: CampStateBridge): ChoppingHudModel {
+export function buildChoppingHudModelFromBridge(
+  bridge: CampStateBridge,
+  rootsReady = 0,
+): ChoppingHudModel {
   return {
     countdownText: formatCountdownFromSeconds(bridge.fireRemainingSec),
     countdownUrgent: isCountdownUrgentFromSeconds(bridge.fireRemainingSec),
     ember: bridge.ember,
-    fuelExtensionText: `+${bridge.fuelExtensionSec}s`,
-    addFuelEnabled: bridge.woodStack > 0 && bridge.fireRatio < 1,
-    // 桥不暴露分流开关（宿主侧的状态），这里给中性文案。
-    divertLabel: formatDivertLabel(false),
-    divertEnabled: false,
+    returnLabel: formatReturnLabel(rootsReady),
+    returnEnabled: true,
   };
 }
