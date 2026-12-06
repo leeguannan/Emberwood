@@ -71,6 +71,13 @@ export interface ShareCardModel {
   readonly stage: ShareStage;
   /** 可选背景（WebGL 画布 / 2D 画布 / 图片），会被压暗后铺满。 */
   readonly background?: unknown;
+  /**
+   * 可选副标题：玩家营地的主视觉文案。
+   *
+   * 阶段 3「暖光北欧小木屋」解锁后由总控带上这行字 —— 好友看到卡片就知道
+   * 对方把营地经营成了什么样，而不只是「守了多久」。
+   */
+  readonly subtitle?: string;
 }
 
 /** 分享卡取材场景。 */
@@ -134,6 +141,7 @@ export function buildShareTitle(
   splits: number,
   stage: ShareStage = 'campfire',
   prefix = '',
+  subtitle = '',
 ): string {
   const watch = sanitizeSeconds(bestSec);
   const count = sanitizeSplits(splits);
@@ -159,7 +167,25 @@ export function buildShareTitle(
     core = Array.from(short).length > budget ? STAGE_COPY[stage].verb : short;
   }
 
+  // 副标题（营地主视觉）优先级最低：塞得下才带，塞不下先砍它。
+  const tag = sanitizeSubtitle(subtitle);
+  if (tag.length > 0) {
+    const tagged = `${tag}｜${core}`;
+    if (Array.from(tagged).length <= budget) {
+      core = tagged;
+    }
+  }
+
   return `${truncateByCodePoint(core, budget)}，${SHARE_CALL_TO_ACTION}`;
+}
+
+/** 副标题清洗：去控制字符、去空白、限长 18 个码点。 */
+function sanitizeSubtitle(value: string): string {
+  if (typeof value !== 'string') {
+    return '';
+  }
+  const cleaned = value.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  return truncateByCodePoint(cleaned, 18);
 }
 
 /** 卡片上那行大字（守夜时长 / 劈柴数）。 */
@@ -246,6 +272,14 @@ export function paintShareCard(ctx: ShareCanvas2D, model: ShareCardModel): void 
   ctx.fillStyle = SHARE_COLORS.brand;
   ctx.font = '600 20px "PingFang SC", "Helvetica Neue", sans-serif';
   ctx.fillText('燃薪 · Emberwood', 34, 62);
+
+  // 4.5 营地主视觉副标题（阶段 3 木屋解锁后出现）
+  const subtitle = sanitizeSubtitle(model.subtitle ?? '');
+  if (subtitle.length > 0) {
+    ctx.fillStyle = stage.accent;
+    ctx.font = '600 18px "PingFang SC", "Helvetica Neue", sans-serif';
+    ctx.fillText(subtitle, 34, 94, w - 68);
+  }
 
   // 5. 主数据
   const headline = buildCardHeadline(model.bestSec, model.splits);
@@ -382,7 +416,13 @@ export function createShareService(options: ShareServiceOptions): ShareService {
       log('share card render threw', error);
     }
     const payload: { title: string; query: string; imageUrl?: string } = {
-      title: buildShareTitle(model.bestSec, model.splits, model.stage, options.titlePrefix ?? ''),
+      title: buildShareTitle(
+        model.bestSec,
+        model.splits,
+        model.stage,
+        options.titlePrefix ?? '',
+        model.subtitle ?? '',
+      ),
       query: buildShareQuery(model),
     };
     if (imageUrl.length > 0) {
@@ -412,7 +452,13 @@ export function createShareService(options: ShareServiceOptions): ShareService {
       }
       tryCall(() =>
         onShareAppMessage.call(api, () => ({
-          title: buildShareTitle(model.bestSec, model.splits, model.stage, options.titlePrefix ?? ''),
+          title: buildShareTitle(
+            model.bestSec,
+            model.splits,
+            model.stage,
+            options.titlePrefix ?? '',
+            model.subtitle ?? '',
+          ),
           query: buildShareQuery(model),
         })),
       );

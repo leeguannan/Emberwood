@@ -1,0 +1,52 @@
+{
+  // 燃薪 · Emberwood —— 浏览器试玩包的 TypeScript 编译配置
+  //
+  // 与仓库根 tsconfig.json 的关系：
+  //   继承根配置的严格性（strict / exactOptionalPropertyTypes / noUnusedLocals …），
+  //   但把「输出形态」整体换成浏览器直接加载 ESM 的样子。
+  //
+  // 与微信小游戏端（minigame/tsconfig.build.json）的差别：
+  //   - module: ESNext        浏览器原生 ESM，importmap 解析裸模块名。
+  //   - moduleResolution: Bundler  与 importmap 的解析口径一致（无扩展名也能找到包）。
+  //   - lib: [ES2022, DOM, DOM.Iterable]  浏览器端有完整 DOM。
+  //   - types: []             浏览器端没有 Node 全局。
+  //
+  // 产物路径（相对本文件所在目录仓库根解析）：
+  //   outDir = ./dist-web，rootDir = ./src
+  //   → src/main.ts            编译为 dist-web/main.js
+  //   → src/scene/campfire/campHud.ts 编译为 dist-web/scene/campfire/campHud.js
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": [],
+    "noEmit": false,
+    "outDir": "./dist-web",
+    "rootDir": "./src",
+    // 源码用 `import './x.ts'` 的显式扩展名写法；
+    // rewriteRelativeImportExtensions 负责在产物里改写成 `./x.js`（浏览器能加载的形式）。
+    "allowImportingTsExtensions": true,
+    "rewriteRelativeImportExtensions": true,
+    "sourceMap": true,
+    "declaration": false,
+    "skipLibCheck": true
+  },
+  "include": [
+    "src/main.ts",
+    "src/app/**/*.ts",
+    "src/scene/**/*.ts",
+    "src/game/**/*.ts",
+    "src/audio/**/*.ts",
+    "src/wechat/**/*.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "src/node_modules",
+    "minigame",
+    "dist-web",
+    "**/*.test.ts",
+    "**/*.test.mjs"
+  ]
+}

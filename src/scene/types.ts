@@ -401,6 +401,48 @@ export interface ChoppingScene {
 /* 篝火营地场景                                                                */
 /* -------------------------------------------------------------------------- */
 
+/* -------------------------------------------------------------------------- */
+/* 营地 HUD 社交入口                                                            */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 营地 HUD 上的社交入口动作。
+ *
+ * 三个入口的顺序是固定的：**好友守夜榜 → 分享名片 → 看视频领松脂**。
+ * 动作本身不含玩法语义，场景只负责把点击转抛给上层（见 `onSocialAction`）。
+ */
+export type CampSocialAction = 'openRank' | 'shareCard' | 'watchAd';
+
+/** 单颗社交入口按钮的展示态。 */
+export interface CampSocialHudButton {
+  readonly action: CampSocialAction;
+  readonly label: string;
+  readonly enabled: boolean;
+  readonly accent: 'warm' | 'calm';
+}
+
+/**
+ * 社交入口按钮组；某项为 null / 缺省 = 该入口整颗不出现（不是置灰）。
+ *
+ * 「不出现」与「置灰」是两件事：置灰表示入口在、但此刻不可点（仍占位）；
+ * 不出现表示这个入口此刻根本不存在（例如广告还没看完、榜单没解锁）。
+ */
+export interface CampSocialHudState {
+  readonly rank?: CampSocialHudButton | null;
+  readonly share?: CampSocialHudButton | null;
+  readonly ad?: CampSocialHudButton | null;
+}
+
+/**
+ * 社交入口来源：每帧读取，保证广告入口随火势实时出现 / 消失。
+ *
+ * 实现方只需要给一个取数函数，场景每帧问它一次要画什么；
+ * 这样「看视频领松脂」这类入口才能跟着火势实时冒出来或收回去。
+ */
+export interface CampSocialHudSource {
+  getSocialHud(): CampSocialHudState | null;
+}
+
 /**
  * 篝火场景的音频桥。
  *
@@ -444,6 +486,18 @@ export interface CampfireSceneOptions {
   readonly campState?: Partial<CampState>;
   /** 是否显示 HUD（无 DOM 环境下自动跳过）。 */
   readonly enableHud?: boolean;
+  /**
+   * 社交入口来源（好友榜 / 分享 / 看广告）。缺省 = 不显示任何社交入口。
+   *
+   * 场景**每帧**调用一次 `getSocialHud()`，所以入口可以随火势实时出现 / 消失。
+   */
+  readonly social?: CampSocialHudSource | null;
+  /**
+   * 玩家点了社交入口时回调（由上层 App 接去开面板 / 拉分享 / 拉广告）。
+   *
+   * 场景只负责「点了哪颗」，打开面板、唤起分享、拉激励视频都归上层。
+   */
+  readonly onSocialAction?: (action: CampSocialAction) => void;
   /**
    * 「去劈柴」按钮回调：营地页把玩家送进劈柴场景。
    *

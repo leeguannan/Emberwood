@@ -2,6 +2,14 @@
 node_modules/
 minigame/dist/
 minigame/node_modules/
+# Web 构建产物：scripts/build-web.mjs 生成
+dist-web/
+# 微信主包的分包资源：运行时才需要，由 scripts/build-wechat.mjs 生成
+minigame/assets/
+minigame/miniprogram_npm/
+# 开放数据域子包：运行时才需要，由 scripts/build-wechat.mjs 生成
+minigame/openDataContext/wechatlib/
+minigame/openDataContext/package.json
 
 # 软链接：src/node_modules → minigame/node_modules
 # （让仓库根的 src/ 能解析到 minigame/ 下的依赖）

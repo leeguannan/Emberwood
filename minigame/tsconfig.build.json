@@ -1,0 +1,53 @@
+{
+  // 燃薪 · Emberwood —— 微信小游戏真机包的 TypeScript 编译配置
+  //
+  // 与仓库根 tsconfig.json 的关系：
+  //   继承根配置的严格性（strict / exactOptionalPropertyTypes / noUnusedLocals …），
+  //   但把「输出形态」整体换成微信小游戏需要的样子。
+  //
+  // 与浏览器端的差别：
+  //   - module: commonjs      微信小游戏主域跑 CommonJS（require / module.exports）。
+  //   - moduleResolution: node10  node10 解析规则，微信运行时的 require 与之一致。
+  //   - lib: [ES2020, DOM]    DOM 只用于「类型层面」：src/scene 里大量 HTMLCanvasElement
+  //                           断言；运行时微信端没有 DOM，业务代码不得调用 DOM API。
+  //   - types: []             不引入 @types/node（微信端没有 Node 全局）。
+  //
+  // 产物路径（相对本文件所在目录 minigame/ 解析）：
+  //   outDir = ./dist，rootDir = ../src
+  //   → src/app/wechatBoot.ts      编译为 dist/app/wechatBoot.js
+  //   → src/wechat/openDataDomain.ts 编译为 dist/wechat/openDataDomain.js
+  // 正好对上 minigame/game.js 与 minigame/openDataContext/index.js 的 require 路径。
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "target": "ES2020",
+    "module": "commonjs",
+    "moduleResolution": "node10",
+    "lib": ["ES2020", "DOM"],
+    "types": [],
+    "noEmit": false,
+    "outDir": "./dist",
+    "rootDir": "../src",
+    // 源码用 `import './x.ts'` 的显式扩展名写法；
+    // rewriteRelativeImportExtensions 负责在产物里改写成 `require("./x.js")`。
+    "allowImportingTsExtensions": true,
+    "rewriteRelativeImportExtensions": true,
+    "sourceMap": false,
+    "skipLibCheck": true,
+    "declaration": false,
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true
+  },
+  "include": [
+    "../src/app/**/*.ts",
+    "../src/scene/**/*.ts",
+    "../src/game/**/*.ts",
+    "../src/audio/**/*.ts",
+    "../src/wechat/**/*.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "../node_modules",
+    "../src/main.ts",
+    "../src/**/*.test.ts"
+  ]
+}

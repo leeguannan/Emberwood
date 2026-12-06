@@ -18,6 +18,10 @@
  * 不依赖任何图片素材，也不依赖 DOM 字体（font 用系统字体栈字符串）。
  */
 
+// 社交入口的**状态契约**放在 `src/scene/types.ts`（与上层 App 的注入契约同处）。
+// 这里只 `import type`：运行时不会引入任何依赖，纯逻辑层依旧可以在 node 里直测。
+import type { CampSocialAction, CampSocialHudButton, CampSocialHudState } from '../types.ts';
+
 /* -------------------------------------------------------------------------- */
 /* 上下文接口                                                                  */
 /* -------------------------------------------------------------------------- */
@@ -94,6 +98,21 @@ export interface CampHudButton {
   readonly accent: 'warm' | 'calm';
 }
 
+/**
+ * 单颗社交入口按钮（几何 + 展示态）。
+ *
+ * 与 `CampHudButton` 平行：同样持有自己的矩形、同样有「置灰不命中」的规则，
+ * 区别只在于它属于**社交行**（左上角）而不是底部按钮行。
+ */
+export interface CampHudSocialButton {
+  readonly action: CampSocialAction;
+  readonly rect: CampHudRect;
+  readonly label: string;
+  readonly enabled: boolean;
+  /** 视觉强调档：暖（可点的关键动作）/ 静（次要动作）。 */
+  readonly accent: 'warm' | 'calm';
+}
+
 export interface CampHudLayout {
   readonly viewportWidth: number;
   readonly viewportHeight: number;
@@ -108,6 +127,12 @@ export interface CampHudLayout {
   readonly statusLine: CampHudRect;
   /** 底部按钮行。 */
   readonly buttons: readonly CampHudButton[];
+  /**
+   * 左上角社交入口行（好友守夜榜 / 分享名片 / 看视频领松脂）。
+   *
+   * 缺省来源时是空数组——社交入口整颗不出现，也不占位、不影响任何命中测试。
+   */
+  readonly socialButtons: readonly CampHudSocialButton[];
 }
 
 /** HUD 展示模型（由上层从 CampState 填充）。 */
@@ -237,6 +262,35 @@ const BUTTON_FONT = 11;
 /** 最小按钮字号（px）：再窄就交给 fillText 的 maxWidth 挤压。 */
 const MIN_BUTTON_FONT = 9;
 
+/**
+ * 社交入口按钮宽度（基准 px）。
+ *
+ * 社交行在**视口左上角**，与右上角火势面板同一水平带，
+ * 所以宽度是「理想值」：真正落位时还要按与面板之间的可用宽度收窄（见 `computeCampSocialButtons`）。
+ */
+const SOCIAL_BUTTON_WIDTH = 118;
+
+/** 社交入口按钮高度（基准 px）：比底部按钮矮一档——它是次级入口，不是主操作。 */
+const SOCIAL_BUTTON_HEIGHT = 34;
+
+/** 社交入口按钮的基准字号（px）：比底部按钮小一档。 */
+const SOCIAL_BUTTON_FONT = 10;
+
+/** 社交入口按钮之间的间距（基准 px）。 */
+const SOCIAL_BUTTON_GAP = 6;
+
+/** 社交行与火势面板之间的最小水平间距（基准 px）。 */
+const SOCIAL_PANEL_GAP = 8;
+
+/** 社交入口按钮的最小宽度（基准 px）：再窄就换行排布，宁可折行也不把字挤成一条。 */
+const SOCIAL_MIN_BUTTON_WIDTH = 60;
+
+/** 社交行换行时两行之间的纵向间距（基准 px）。 */
+const SOCIAL_ROW_GAP = 6;
+
+/** 社交行与底部按钮行之间的最小纵向间距（基准 px）。 */
+const SOCIAL_ROW_CLEARANCE = 8;
+
 /** 系统字体栈（不依赖任何网络字体）。 */
 const FONT_STACK = '"PingFang SC","Microsoft YaHei","Hiragino Sans GB",sans-serif';
 
@@ -278,6 +332,18 @@ const DEFAULT_BUTTON_LABELS: Record<CampHudAction, string> = {
   returnToCamp: '带着木柴回篝火',
 };
 
+/**
+ * 社交入口的默认文案。
+ *
+ * 上层一般会自己给文案（例如「好友守夜榜 · 第 3 名」），这里只做兜底：
+ * 文案为空串时用默认词，避免画出一颗没有字的空按钮。
+ */
+const DEFAULT_SOCIAL_LABELS: Record<CampSocialAction, string> = {
+  openRank: '好友守夜榜',
+  shareCard: '分享名片',
+  watchAd: '看视频领松脂',
+};
+
 /* -------------------------------------------------------------------------- */
 /* 布局                                                                        */
 /* -------------------------------------------------------------------------- */
@@ -291,9 +357,16 @@ const DEFAULT_BUTTON_LABELS: Record<CampHudAction, string> = {
  *
  * 槽位分工：
  * - 右上角：火势面板（倒计时 + 火势条 + 小字），面板下方是状态行；
+ * - 左上角：社交入口行（好友榜 / 分享 / 看视频），可缺省；
  * - 底部：一整行等分槽位，从左到右对应 `CAMP_HUD_BUTTON_ACTIONS`。
+ *
+ * `social` 是可选的第二个参数：缺省或为 null 时**不画任何社交入口**
+ * （`socialButtons` 为空数组），既有单参调用方的行为完全不变。
  */
-export function computeCampHudLayout(viewport: CampHudViewport): CampHudLayout {
+export function computeCampHudLayout(
+  viewport: CampHudViewport,
+  social?: CampSocialHudState | null,
+): CampHudLayout {
   const viewportWidth = Math.max(1, viewport.width);
   const viewportHeight = Math.max(1, viewport.height);
   const safeTop = Math.max(0, viewport.safeTop ?? 0);
@@ -372,6 +445,21 @@ export function computeCampHudLayout(viewport: CampHudViewport): CampHudLayout {
     cursorX += width + gap;
   }
 
+  // --- 左上角社交入口行 --------------------------------------------------
+  // 社交行与火势面板同处「安全区之下」这条水平带，所以两者只能靠**水平**分开：
+  // 可用宽度 = 火势面板左缘 - 社交行左缘 - 面板间距。
+  // 底部按钮行在屏幕另一头，天然不会撞上；这里仍然留一段纵向净空做兜底。
+  const socialOriginX = pad;
+  const socialOriginY = safeTop + pad;
+  const socialAvailWidth = Math.max(0, firePanel.x - socialOriginX - SOCIAL_PANEL_GAP * scale);
+  const socialButtons = computeCampSocialButtons(social, {
+    scale,
+    originX: socialOriginX,
+    originY: socialOriginY,
+    availWidth: socialAvailWidth,
+    maxBottom: rowTop - SOCIAL_ROW_CLEARANCE * scale,
+  });
+
   return {
     viewportWidth,
     viewportHeight,
@@ -381,7 +469,107 @@ export function computeCampHudLayout(viewport: CampHudViewport): CampHudLayout {
     fireBar,
     statusLine,
     buttons,
+    socialButtons,
   };
+}
+
+/**
+ * 计算左上角社交入口行。
+ *
+ * 规则（与上层 App 的注入契约一一对应）：
+ * - **顺序固定**：好友守夜榜 → 分享名片 → 看视频领松脂；
+ * - **缺项整颗不出现**：`rank` / `share` / `ad` 为 null 或缺省时，
+ *   该入口不占位，剩下的按钮顺次前移（不留空洞）；
+ * - **置灰仍占位**：`enabled === false` 的按钮照常占一块矩形，只是画成低对比度。
+ *
+ * 宽度策略：先用基准宽度（`SOCIAL_BUTTON_WIDTH` × 缩放）排一行；
+ * 放不下就按可用宽度**等分**（三颗仍然等宽）；再窄就换行，宁可折行也不把字挤扁。
+ */
+function computeCampSocialButtons(
+  social: CampSocialHudState | null | undefined,
+  options: {
+    readonly scale: number;
+    /** 社交行左缘（视口坐标系）。 */
+    readonly originX: number;
+    /** 社交行上缘（视口坐标系，通常是安全区之下）。 */
+    readonly originY: number;
+    /** 与右上角火势面板之间的可用宽度。 */
+    readonly availWidth: number;
+    /** 允许占到的最低下沿（底部按钮行之上）。 */
+    readonly maxBottom: number;
+  },
+): CampHudSocialButton[] {
+  if (social === null || social === undefined) {
+    return [];
+  }
+
+  // 固定顺序收集出现过的入口（缺项直接跳过，不占位）。
+  const entries: { readonly action: CampSocialAction; readonly button: CampSocialHudButton }[] = [];
+  if (social.rank !== null && social.rank !== undefined) {
+    entries.push({ action: 'openRank', button: social.rank });
+  }
+  if (social.share !== null && social.share !== undefined) {
+    entries.push({ action: 'shareCard', button: social.share });
+  }
+  if (social.ad !== null && social.ad !== undefined) {
+    entries.push({ action: 'watchAd', button: social.ad });
+  }
+  if (entries.length === 0) {
+    return [];
+  }
+
+  const scale = options.scale;
+  const gap = SOCIAL_BUTTON_GAP * scale;
+  const height = SOCIAL_BUTTON_HEIGHT * scale;
+  const idealWidth = SOCIAL_BUTTON_WIDTH * scale;
+  const totalIdeal = entries.length * idealWidth + (entries.length - 1) * gap;
+
+  let width: number;
+  let perRow: number;
+  if (totalIdeal <= options.availWidth) {
+    // 宽度充裕：按基准宽度排一行。
+    width = idealWidth;
+    perRow = entries.length;
+  } else {
+    const equalWidth = (options.availWidth - (entries.length - 1) * gap) / entries.length;
+    const minWidth = SOCIAL_MIN_BUTTON_WIDTH * scale;
+    if (equalWidth >= minWidth) {
+      // 放得下但要收窄：三颗仍等宽，按可用宽度均分。
+      width = equalWidth;
+      perRow = entries.length;
+    } else {
+      // 太窄：按最小宽度折行，宁可多占一行也不把字挤成一条线。
+      width = minWidth;
+      perRow = Math.max(1, Math.floor((options.availWidth + gap) / (minWidth + gap)));
+    }
+  }
+
+  const rowGap = SOCIAL_ROW_GAP * scale;
+  const rows = Math.ceil(entries.length / perRow);
+  const totalHeight = rows * height + (rows - 1) * rowGap;
+  // 兜底：极端矮视口下社交行会撞到底部按钮行，这时宁可不画（整颗不出现）。
+  if (options.originY + totalHeight > options.maxBottom) {
+    return [];
+  }
+
+  const buttons: CampHudSocialButton[] = [];
+  for (const [index, entry] of entries.entries()) {
+    const row = Math.floor(index / perRow);
+    const column = index % perRow;
+    buttons.push({
+      action: entry.action,
+      rect: {
+        x: options.originX + column * (width + gap),
+        y: options.originY + row * (height + rowGap),
+        width,
+        height,
+      },
+      label: entry.button.label.length > 0 ? entry.button.label : DEFAULT_SOCIAL_LABELS[entry.action],
+      enabled: entry.button.enabled,
+      accent: entry.button.accent,
+    });
+  }
+  return buttons;
 }
 
 /**
@@ -467,6 +655,31 @@ export function hitCampHudAction(layout: CampHudLayout, x: number, y: number): C
 }
 
 /**
+ * 社交入口命中测试：返回被点中的社交动作，未命中返回 null。
+ *
+ * 判定口径与 `hitCampHudAction` 完全一致（`rectContains` 含边界），
+ * 唯一的差别是这里**只认社交行**（左上角），不会误伤底部按钮。
+ *
+ * **置灰的入口不命中**（`enabled === false` 直接跳过）：
+ * 它只是「占位显示」，告诉玩家这里有个还没解锁的入口，但点不动。
+ */
+export function hitCampSocialAction(
+  layout: CampHudLayout,
+  x: number,
+  y: number,
+): CampSocialAction | null {
+  for (const button of layout.socialButtons) {
+    if (!button.enabled) {
+      continue;
+    }
+    if (rectContains(button.rect, x, y)) {
+      return button.action;
+    }
+  }
+  return null;
+}
+
+/**
  * 把模型里的按钮文案 / 可用态合进布局。
  *
  * 规则（也是「看得见」与「点得到」一致的根本保证）：
@@ -524,7 +737,8 @@ export function mergeCampHudButtons(
  * 4. 面板小字（余烬缓燃 / 添柴 +32s）；
  * 5. 状态行（建材 / 体力 + 余烬 / 禅意 / 雪狐在访）；
  * 6. 烹煮提示（按钮行上方居中）；
- * 7. 底部按钮行（暖色强调 / 次要 / 禁用降透明度）。
+ * 7. 底部按钮行（暖色强调 / 次要 / 禁用降透明度）；
+ * 8. 左上角社交入口行（好友榜 / 分享 / 看视频）。
  */
 export function paintCampHud(ctx: CampHudCanvas2D, layout: CampHudLayout, model: CampHudModel): void {
   const scale = hudScale(layout.viewportWidth);
@@ -539,6 +753,8 @@ export function paintCampHud(ctx: CampHudCanvas2D, layout: CampHudLayout, model:
     paintStatusLine(ctx, layout.statusLine, model, scale);
     paintBrewHint(ctx, layout, model, scale);
     paintButtons(ctx, merged.buttons, scale);
+    // 社交入口行画在最上层：它是浮在场景上的可点入口。
+    paintSocialButtons(ctx, layout.socialButtons, scale);
   } finally {
     ctx.restore();
   }
@@ -774,36 +990,85 @@ function paintButtons(
 
 /** 单个按钮：圆角底 + 描边 + 居中文案（最多两行）。 */
 function paintButton(ctx: CampHudCanvas2D, button: CampHudButton, scale: number): void {
-  const rect = button.rect;
+  paintRectButton(
+    ctx,
+    button.rect,
+    button.label,
+    button.enabled,
+    button.accent,
+    BUTTON_FONT * scale,
+    scale,
+  );
+}
+
+/**
+ * 左上角社交入口行。
+ *
+ * 空数组时**一个像素都不画**——没有社交来源时 HUD 与改动前完全一致。
+ */
+function paintSocialButtons(
+  ctx: CampHudCanvas2D,
+  buttons: readonly CampHudSocialButton[],
+  scale: number,
+): void {
+  for (const button of buttons) {
+    paintRectButton(
+      ctx,
+      button.rect,
+      button.label,
+      button.enabled,
+      button.accent,
+      SOCIAL_BUTTON_FONT * scale,
+      scale,
+    );
+  }
+}
+
+/**
+ * 画一颗矩形按钮：圆角底 + 描边 + 居中文案。
+ *
+ * 底部按钮与社交入口共用这套视觉语言，只是字号基准不同：
+ * 暖色强调用暖底 + 亮字，静默档用静默底 + 米白字，
+ * 置灰（`enabled === false`）整体降透明度并换成灰字。
+ */
+function paintRectButton(
+  ctx: CampHudCanvas2D,
+  rect: CampHudRect,
+  label: string,
+  enabled: boolean,
+  accent: 'warm' | 'calm',
+  baseFontSize: number,
+  scale: number,
+): void {
   const radius = Math.max(4, Math.min(rect.width, rect.height) * 0.22);
 
   ctx.save();
   try {
-    if (!button.enabled) {
+    if (!enabled) {
       // 禁用态：整体降透明度。
       ctx.globalAlpha = 0.42;
     }
 
     traceRoundedRect(ctx, rect, radius);
-    ctx.fillStyle = button.accent === 'warm' ? CAMP_HUD_COLORS.warmFill : CAMP_HUD_COLORS.calmFill;
+    ctx.fillStyle = accent === 'warm' ? CAMP_HUD_COLORS.warmFill : CAMP_HUD_COLORS.calmFill;
     ctx.fill();
     ctx.lineWidth = 1;
-    ctx.strokeStyle = button.accent === 'warm' ? CAMP_HUD_COLORS.warm : CAMP_HUD_COLORS.calmStroke;
+    ctx.strokeStyle = accent === 'warm' ? CAMP_HUD_COLORS.warm : CAMP_HUD_COLORS.calmStroke;
     ctx.stroke();
 
-    if (button.label.length === 0) {
+    if (label.length === 0) {
       return;
     }
 
-    const baseSize = Math.max(MIN_BUTTON_FONT, Math.round(BUTTON_FONT * scale));
-    const fitted = fitLabel(ctx, button.label, rect.width - 8 * scale, baseSize);
+    const baseSize = Math.max(MIN_BUTTON_FONT, Math.round(baseFontSize));
+    const fitted = fitLabel(ctx, label, rect.width - 8 * scale, baseSize);
     ctx.font = fontOf(fitted.size);
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    if (!button.enabled) {
+    if (!enabled) {
       ctx.fillStyle = CAMP_HUD_COLORS.quiet;
     } else {
-      ctx.fillStyle = button.accent === 'warm' ? CAMP_HUD_COLORS.warmLight : CAMP_HUD_COLORS.cream;
+      ctx.fillStyle = accent === 'warm' ? CAMP_HUD_COLORS.warmLight : CAMP_HUD_COLORS.cream;
     }
 
     const lineHeight = fitted.size * 1.15;

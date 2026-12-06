@@ -1,0 +1,40 @@
+{
+  "description": "燃薪 · Emberwood —— 微信小游戏真机工程壳（构建产物由 scripts/build-wechat.mjs 生成）",
+  "appid": "touristappid",
+  "projectname": "emberwood",
+  "compileType": "game",
+  "miniprogramRoot": "./",
+  "libVersion": "3.5.5",
+  "setting": {
+    "es6": true,
+    "enhance": false,
+    "postcss": false,
+    "minified": false,
+    "urlCheck": false,
+    "coverView": true,
+    "autoAudits": false,
+    "showShadowRootInWxmlPanel": false,
+    "babelSetting": {
+      "ignore": [],
+      "disablePlugins": [],
+      "outputPath": ""
+    },
+    "ignoreUploadUnusedFiles": false
+  },
+  "packOptions": {
+    "ignore": [
+      { "type": "folder", "value": "node_modules" },
+      { "type": "folder", "value": ".git" },
+      { "type": "suffix", "value": ".ts" },
+      { "type": "suffix", "value": ".md" },
+      { "type": "regexp", "value": "^package\\.json$" },
+      { "type": "regexp", "value": "^pnpm-lock\\.yaml$" },
+      { "type": "regexp", "value": "^tsconfig\\.build\\.json$" }
+    ]
+  },
+  "condition": {
+    "game": {
+      "list": []
+    }
+  }
+}

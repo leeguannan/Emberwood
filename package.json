@@ -6,10 +6,16 @@
   "type": "module",
   "scripts": {
     "test": "node --test \"src/**/*.test.ts\"",
+    "dev": "node scripts/dev-web.mjs",
+    "build": "node scripts/build-web.mjs",
+    "verify:app": "node scripts/verify-app.mjs",
+    "build:wechat": "node scripts/build-wechat.mjs",
     "typecheck": "tsc --noEmit",
+    "typecheck:app": "tsc --noEmit -p src/app/tsconfig.json",
+    "typecheck:app:test": "tsc --noEmit -p src/app/tsconfig.test.json",
     "typecheck:scene": "tsc --noEmit -p src/scene/tsconfig.json",
     "typecheck:scene:test": "tsc --noEmit -p src/scene/tsconfig.test.json",
-    "typecheck:all": "tsc --noEmit && tsc --noEmit -p src/scene/tsconfig.json && tsc --noEmit -p src/scene/tsconfig.test.json && tsc --noEmit -p src/wechat/tsconfig.json && tsc --noEmit -p src/wechat/tsconfig.test.json",
+    "typecheck:all": "tsc --noEmit && tsc --noEmit -p src/app/tsconfig.json && tsc --noEmit -p src/app/tsconfig.test.json && tsc --noEmit -p src/scene/tsconfig.json && tsc --noEmit -p src/scene/tsconfig.test.json && tsc --noEmit -p src/wechat/tsconfig.json && tsc --noEmit -p src/wechat/tsconfig.test.json",
     "typecheck:wechat": "tsc --noEmit -p src/wechat/tsconfig.json",
     "typecheck:wechat:test": "tsc --noEmit -p src/wechat/tsconfig.test.json"
   },

@@ -13,6 +13,7 @@ import {
   computeCampHudLayout,
   computeChoppingHudLayout,
   hitCampHudAction,
+  hitCampSocialAction,
   hitChoppingHudAction,
   mergeCampHudButtons,
   paintCampHud,
@@ -25,6 +26,7 @@ import {
   type CampHudModel,
   type CampHudRect,
 } from './campHud.ts';
+import type { CampSocialHudState } from '../types.ts';
 
 /* -------------------------------------------------------------------------- */
 /* 假 2D 上下文（recorder）                                                     */
@@ -716,4 +718,240 @@ describe('computeChoppingHudLayout / paintChoppingHud', () => {
     );
     assert.ok(noSafe.returnButton.y + noSafe.returnButton.height <= noSafe.bar.y);
   });
+});
+
+/* -------------------------------------------------------------------------- */
+/* 社交入口行                                                                    */
+/* -------------------------------------------------------------------------- */
+
+/** 造一份三颗入口齐全的社交状态（缺项用 null 表示「整颗不出现」）。 */
+function makeSocialState(overrides: Partial<CampSocialHudState> = {}): CampSocialHudState {
+  const base: CampSocialHudState = {
+    rank: { action: 'openRank', label: '好友守夜榜', enabled: true, accent: 'warm' },
+    share: { action: 'shareCard', label: '分享名片', enabled: true, accent: 'calm' },
+    ad: { action: 'watchAd', label: '看视频领松脂', enabled: true, accent: 'warm' },
+  };
+  return { ...base, ...overrides };
+}
+
+describe('社交入口行', () => {
+  const viewports = [
+    { name: '1440x810', width: 1440, height: 810, safeTop: 24 },
+    { name: '390x844', width: 390, height: 844, safeTop: 0 },
+  ];
+
+  for (const viewport of viewports) {
+    describe(`${viewport.name}`, () => {
+      const layout = computeCampHudLayout(
+        { width: viewport.width, height: viewport.height, safeTop: viewport.safeTop },
+        makeSocialState(),
+      );
+
+      it('社交行落在左上角安全区之下', () => {
+        const first = layout.socialButtons[0];
+        assert.ok(first !== undefined, '社交行应有按钮');
+        assert.ok(first.rect.x < viewport.width / 2, '社交行应落在左半屏');
+        assert.ok(first.rect.y >= layout.safeTop, '社交行应在安全区之下');
+        assert.ok(first.rect.y + first.rect.height <= viewport.height, '社交行不应越过下边界');
+        // 全部按钮都在安全区之下
+        for (const button of layout.socialButtons) {
+          assert.ok(button.rect.y >= layout.safeTop, '社交按钮应在安全区之下');
+        }
+      });
+
+      it('社交行不与右上角火势面板重叠', () => {
+        assert.ok(layout.socialButtons.length > 0, '社交行应有按钮');
+        for (const button of layout.socialButtons) {
+          assert.ok(
+            !overlaps(button.rect, layout.firePanel),
+            `社交按钮压住了火势面板：${JSON.stringify(button.rect)} vs ${JSON.stringify(layout.firePanel)}`,
+          );
+        }
+      });
+
+      it('社交行不与底部按钮行重叠', () => {
+        const bottom = layout.buttons[0];
+        assert.ok(bottom !== undefined, '底部按钮行应存在');
+        const rowRect: CampHudRect = {
+          x: bottom.rect.x,
+          y: bottom.rect.y,
+          width: viewport.width,
+          height: bottom.rect.height,
+        };
+        for (const button of layout.socialButtons) {
+          assert.ok(
+            !overlaps(button.rect, rowRect),
+            `社交按钮压住了底部按钮行：${JSON.stringify(button.rect)}`,
+          );
+          assert.ok(
+            button.rect.y + button.rect.height <= bottom.rect.y,
+            '社交按钮底沿应在底部按钮行之上',
+          );
+        }
+      });
+
+      it('三颗入口齐全时顺序为 rank → share → ad', () => {
+        assert.deepEqual(
+          layout.socialButtons.map((button) => button.action),
+          ['openRank', 'shareCard', 'watchAd'],
+        );
+        // 从左到右排列
+        for (let index = 1; index < layout.socialButtons.length; index += 1) {
+          const previous = layout.socialButtons[index - 1];
+          const current = layout.socialButtons[index];
+          assert.ok(previous !== undefined && current !== undefined);
+          assert.ok(
+            current.rect.x > previous.rect.x,
+            '社交按钮应从左到右排列',
+          );
+        }
+        // 三颗等宽
+        const widths = new Set(layout.socialButtons.map((button) => button.rect.width));
+        assert.equal(widths.size, 1, '三颗社交按钮应等宽');
+      });
+
+      it('rank 为 null 时只剩两颗，且没有占位空洞', () => {
+        const partial = computeCampHudLayout(
+          { width: viewport.width, height: viewport.height, safeTop: viewport.safeTop },
+          makeSocialState({ rank: null }),
+        );
+        assert.equal(partial.socialButtons.length, 2);
+        assert.deepEqual(
+          partial.socialButtons.map((button) => button.action),
+          ['shareCard', 'watchAd'],
+        );
+        const first = partial.socialButtons[0];
+        const second = partial.socialButtons[1];
+        assert.ok(first !== undefined && second !== undefined);
+        // 间距应远小于一颗按钮的宽度——说明没有给缺项留空位。
+        const spacing = second.rect.x - (first.rect.x + first.rect.width);
+        assert.ok(spacing >= 0, '按钮之间不应重叠');
+        assert.ok(spacing < first.rect.width, `缺项后不该留空洞：spacing=${spacing}`);
+      });
+
+      it('缺省（字段整个不给）与 null 效果一致', () => {
+        const omitted = computeCampHudLayout(
+          { width: viewport.width, height: viewport.height, safeTop: viewport.safeTop },
+          { share: { action: 'shareCard', label: '分享名片', enabled: true, accent: 'calm' } },
+        );
+        assert.equal(omitted.socialButtons.length, 1);
+        assert.equal(omitted.socialButtons[0]?.action, 'shareCard');
+      });
+
+      it('hitCampSocialAction 命中 enabled 按钮并返回对应 action', () => {
+        for (const button of layout.socialButtons) {
+          const center = centerOf(button.rect);
+          assert.equal(
+            hitCampSocialAction(layout, center.x, center.y),
+            button.action,
+            `点中 ${button.action} 应返回它自己`,
+          );
+        }
+      });
+
+      it('置灰按钮（enabled=false）不命中，但仍然占位显示', () => {
+        const grey = computeCampHudLayout(
+          { width: viewport.width, height: viewport.height, safeTop: viewport.safeTop },
+          makeSocialState({
+            ad: { action: 'watchAd', label: '看视频领松脂', enabled: false, accent: 'warm' },
+          }),
+        );
+        assert.equal(grey.socialButtons.length, 3, '置灰入口仍应占位');
+        const ad = grey.socialButtons[2];
+        assert.ok(ad !== undefined);
+        const center = centerOf(ad.rect);
+        assert.equal(hitCampSocialAction(grey, center.x, center.y), null, '置灰入口不该命中');
+        // 其余按钮照常命中
+        const share = grey.socialButtons[1];
+        assert.ok(share !== undefined);
+        const shareCenter = centerOf(share.rect);
+        assert.equal(hitCampSocialAction(grey, shareCenter.x, shareCenter.y), 'shareCard');
+      });
+
+      it('屏幕外的坐标返回 null', () => {
+        assert.equal(hitCampSocialAction(layout, -10, -10), null);
+        assert.equal(hitCampSocialAction(layout, viewport.width + 10, viewport.height + 10), null);
+        assert.equal(hitCampSocialAction(layout, 0, viewport.height - 1), null);
+      });
+
+      it('social 为 null / 缺省时没有社交按钮，且命中恒为 null', () => {
+        const withoutSocial = computeCampHudLayout({
+          width: viewport.width,
+          height: viewport.height,
+          safeTop: viewport.safeTop,
+        });
+        const withNull = computeCampHudLayout(
+          { width: viewport.width, height: viewport.height, safeTop: viewport.safeTop },
+          null,
+        );
+        assert.equal(withoutSocial.socialButtons.length, 0);
+        assert.equal(withNull.socialButtons.length, 0);
+        assert.equal(hitCampSocialAction(withoutSocial, 20, 20), null);
+        assert.equal(hitCampSocialAction(withNull, 20, 20), null);
+      });
+
+      it('所有社交按钮都在画布内', () => {
+        for (const button of layout.socialButtons) {
+          assert.ok(button.rect.x >= 0, '社交按钮不应越出左边界');
+          assert.ok(button.rect.y >= 0, '社交按钮不应越出上边界');
+          assert.ok(
+            button.rect.x + button.rect.width <= viewport.width,
+            '社交按钮不应越出右边界',
+          );
+          assert.ok(
+            button.rect.y + button.rect.height <= viewport.height,
+            '社交按钮不应越出下边界',
+          );
+        }
+      });
+
+      it('绘制：三颗入口的文案都会画出来', () => {
+        const ctx = new FakeCanvas2D();
+        paintCampHud(ctx, layout, makeModel());
+        const all = ctx.texts.map((entry) => entry.text).join('\n');
+        assert.ok(all.includes('好友守夜榜'), `好友榜文案缺失：${all}`);
+        assert.ok(all.includes('分享名片'), `分享文案缺失：${all}`);
+        assert.ok(all.includes('看视频领松脂'), `看视频文案缺失：${all}`);
+      });
+
+      it('绘制：没有社交来源时与改动前完全一致（一个像素都不多画）', () => {
+        const withoutSocial = computeCampHudLayout({
+          width: viewport.width,
+          height: viewport.height,
+          safeTop: viewport.safeTop,
+        });
+        const baseline = new FakeCanvas2D();
+        const withNull = new FakeCanvas2D();
+        paintCampHud(baseline, withoutSocial, makeModel());
+        paintCampHud(
+          withNull,
+          computeCampHudLayout(
+            { width: viewport.width, height: viewport.height, safeTop: viewport.safeTop },
+            null,
+          ),
+          makeModel(),
+        );
+        assert.equal(withNull.calls.length, baseline.calls.length, '绘制调用数不应变化');
+        assert.equal(withNull.rects.length, baseline.rects.length, '绘制矩形数不应变化');
+        assert.equal(withNull.texts.length, baseline.texts.length, '绘制文本数不应变化');
+        const all = withNull.texts.map((entry) => entry.text).join('\n');
+        assert.ok(!all.includes('好友守夜榜'), '没有社交来源就不该画社交文案');
+        assert.ok(!all.includes('分享名片'), '没有社交来源就不该画社交文案');
+      });
+
+      it('绘制：置灰入口降低透明度', () => {
+        const grey = computeCampHudLayout(
+          { width: viewport.width, height: viewport.height, safeTop: viewport.safeTop },
+          makeSocialState({
+            ad: { action: 'watchAd', label: '看视频领松脂', enabled: false, accent: 'warm' },
+          }),
+        );
+        const ctx = new FakeCanvas2D();
+        paintCampHud(ctx, grey, makeModel());
+        const greyText = ctx.texts.find((entry) => entry.text.includes('看视频领松脂'));
+        assert.ok(greyText !== undefined, '置灰入口仍应画出文案');
+        assert.ok(greyText.alpha < 1, `置灰入口应降低透明度：alpha=${greyText.alpha}`);
+      });
+    });
+  }
 });

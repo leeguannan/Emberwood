@@ -9,13 +9,22 @@ pnpm install             # 装开发工具链 + 渲染层依赖（typescript / @
 pnpm test                # node:test 单元测试（Node 22.6+ 原生类型剥离）
 pnpm run typecheck       # 核心层 tsc --noEmit
 pnpm run typecheck:scene # 渲染层 tsc（独立 tsconfig，带 DOM lib）
-pnpm run typecheck:all   # 两层一起跑
+pnpm run typecheck:all   # 七层一起跑（核心 / app / app:test / scene / scene:test / wechat / wechat:test）
+
+pnpm run dev             # 起本地静态服务器（仓库根），浏览器打开 http://127.0.0.1:<port>/ 就能玩完整双场景
+pnpm run build           # 构建 Web 产物到 dist-web/（tsc + importmap + three 随包）
+pnpm run verify:app      # 无头浏览器实测双场景切换（篝火 ⇄ 劈柴全流程）
+pnpm run build:wechat    # 构建微信小游戏工程到 minigame/（主包 + 开放数据域子包）
 
 node scripts/verify-camp.mjs   # 无头浏览器跑营地玩法闭环（20 条断言，退出码即结论）
 node scripts/render-camp.mjs --scene camp --stage 3 --out docs/campfire-scene-stage3.png
 ```
 
 后两条脚本把 `src/scene` 与 `src/game` 的 TypeScript 现场转译成浏览器可加载的 ES Module，再用本机 Chrome 的无头 SwiftShader 打开：`verify-camp.mjs` 在真实场景里点 HUD 与 3D 陈设、读回状态变化；`render-camp.mjs` 截图取景。二者共用 `scripts/lib/headless.mjs`（转译规则只有一处）。
+
+`pnpm run dev` / `build` / `verify:app` 走的是 `src/app/` 总装壳：浏览器里点「去劈柴」进林间劈柴页，劈完点「带着木柴回篝火」把木柴带回营地的备柴垛（落垛动画 + 音效），全程共用同一个 WebGL 渲染器。
+
+`verify:app` 会把两个场景各读回一帧画面，落到 `docs/campfire-app-boot.jpg` 与 `docs/campfire-app-chopping.jpg` 作为实测证据。它不依赖 Chrome 的 `--screenshot`：那个开关在「虚拟时间 + rAF + 软渲染」组合下会挂死，而停掉 rAF 只会截到纯黑图（WebGL 后备缓冲在合成后即被清空）。取而代之，入口页识别 URL 上的 `?capture=1` 打开 `preserveDrawingBuffer`，探测脚本再把主画布缩一半读回成 JPEG。手动试玩时如果想从画布取像素，同样加 `?capture=1` 即可。
 
 仓库根的 `package.json` / `tsconfig.json` 只承载开发工具链，不参与微信小游戏的运行时分包。渲染层 `src/scene/` 需要 DOM 类型，因此单独使用 `src/scene/tsconfig.json`（`lib: DOM`，`types: []`），核心层 `src/game/` 继续保持零 DOM 依赖。
 
@@ -222,7 +231,7 @@ pnpm run typecheck:all   # 四层 tsc 零错误（root / scene / scene:test / we
 - **BGM 不是完整编曲**：7 条 SFX 与 2 首 BGM 全部已是 ElevenLabs 真实产物；但 **Music API 需要付费套餐**（当前 key 为免费档，接口返回 HTTP 402 `paid_plan_required`），BGM 已自动降级为 Sound Effects API 的 `loop: true` 原生无缝循环**音乐音床**（素材真实，但不是编曲版配乐）。升级订阅后重跑 `--only=bgm` 即自动回到 Music API。
 - 篝火场景与劈柴场景的场景纯净语义相反：`ChoppingScene` 禁止出现 `campfire` / `flame` 等关键词（`src/scene/purity.ts`），而 `CampfireScene` 以篝火为主体，两棵场景图不可混用。
 - 火焰与飘雪为实时着色器，未做低配机型的降级开关；真机需按目标机型复核帧率。
-- **真机回归不在本仓库内完成**：微信小游戏运行壳（`game.js` + `project.config.json`）与 TS→JS 打包链路当前尚未建立（`minigame/` 只有运行时依赖声明），因此画面与音频的真机/模拟器回归需先补齐「运行壳 + 构建链路 + AppID」，再在微信开发者工具中模拟。仓库内现有证据是 `docs/campfire-scene.png`（无头 Chrome + SwiftShader 软件渲染近似）。
+- **真机回归不在本仓库内完成**：微信小游戏工程壳已就位（`minigame/game.js` + `game.json` + `project.config.json` + `openDataContext/`），TS→JS 打包链路是 `pnpm run build:wechat`（`scripts/build-wechat.mjs`，零新增依赖，用 `tsc` + 自写 ESM→CJS 转译把 three 打成 `miniprogram_npm/three/index.js`）。但**真机/模拟器回归仍需在微信开发者工具里补 AppID**（`project.config.json` 当前是 `touristappid` 占位）。仓库内现有证据是 `docs/campfire-scene.png` 与 `docs/campfire-app-*.png`（无头 Chrome + SwiftShader 软件渲染近似）。
 
 ## 营地玩法层与围炉养成（`src/game/camp/` + `src/scene/campfire/{cabin,hearth,fox,campHud}.ts`）
 
@@ -313,11 +322,11 @@ node scripts/verify-camp.mjs # 21 条无头闭环断言：添柴/分流/建造/�
 
 ### 已知边界（如实说明）
 
-- **营地状态目前只在内存里**：仓库没有运行壳，也没有存档层，`src/game/camp/` 不碰 `wx.setStorageSync`；宿主需要自己把 `CampState` 序列化落盘。
+- **营地状态目前只在内存里**：仓库有运行壳（`src/app/`）但**没有存档层**，`src/game/camp/` 不碰 `wx.setStorageSync`；宿主需要自己把 `CampState` 序列化落盘。
 - **倒计时是 1 秒步长的前向模拟**，窗口切换点会有 ≤1 秒误差；这是为了拿到「阈值分段 + 天气时变」下的正确答案而付出的代价。
 - **天气是 240 秒周期的确定性函数**（不是随机数）：玩家能感到「风大要多添柴」，但不会因运气猝死——解压优先于随机性。
 - **微信小游戏没有 DOM**：HUD 走纯 2D 上下文（`CampHudCanvas`），宿主传 `wx.createCanvas()` 的离屏画布即可；浏览器预览会自动叠一层 `pointer-events: none` 的画布。两个场景都提供 `handlePointerDown(x, y)`（画布内 CSS 像素），供无 DOM 宿主转发触摸。
-- **仓库里没有游戏壳层**：`createCampfireScene` / `createChoppingScene` 都是工厂函数，目前由验收脚本驱动，尚无「主循环 + 场景切换 + 存档」的正式入口。
+- **存档层仍缺**：总装壳只管「跑起来 + 切场景 + 社交上报」，断点续玩（关闭游戏后恢复火势与木屋阶段）需要宿主补 `wx.setStorageSync` 落盘。
 
 ## 音频子系统（`src/audio/`）
 
@@ -382,7 +391,7 @@ function frame(): void {
 frame();
 ```
 
-> 仓库当前**没有打包链路**（无 vite/rollup 配置），上述代码按「微信小游戏 ESM 分包直接引用」的形态书写，实际落地需按目标工程的构建方式处理 `.ts` 扩展名与分包。
+> 仓库**没有 vite/rollup 依赖**（工具链零新增依赖是硬约束），但打包链路已经建好：`pnpm run build:wechat` 用 `tsc` 出 CommonJS，再把 three 的 ESM 定式转译成 `miniprogram_npm/three/index.js`（上游 `three.cjs` 是 631 字节的废弃垫片，真机会抛 `SyntaxError`，不能直接用）。上面这段示例就是 `src/app/wechatBoot.ts` 的实际做法。
 
 ### 音频资产：ElevenLabs 双通道
 
@@ -495,8 +504,8 @@ void social.share.share({ bestSec, splits, stage: 'campfire' });
 
 ### 已知边界（如实说明）
 
-- **子域包与 `game.json` 不在本仓库内**：本层只提供 `createOpenDataDomain()`，子域入口文件、`openDataContext` 目录、`project.config.json` 需按目标工程接入。仓库当前也没有构建链路。
-- **真机未回归**：所有验证都是 Node 侧单测与 tsc。SharedCanvas 贴图、头像加载、广告拉起必须在微信开发者工具与真机上验证；头像在开放域里只依赖 `onload/onerror`（子域没有可靠定时器），图迟迟不来就一直显示占位圆。
+- **子域包已随仓库提供**：本层提供 `createOpenDataDomain()`，子域入口 `minigame/openDataContext/index.js`、`openDataContext` 目录与 `project.config.json` 都已就位（见「双场景总装壳与运行壳」一节）。**AppID 仍是 `touristappid` 占位**，真机接入要换成自己的 AppID。
+- **真机未回归**：所有验证都是 Node 侧单测、tsc 与无头 Chrome（SwiftShader）近似。SharedCanvas 贴图、头像加载、广告拉起必须在微信开发者工具与真机上验证；头像在开放域里只依赖 `onload/onerror`（子域没有可靠定时器），图迟迟不来就一直显示占位圆。
 - **分享卡的上限**：卡片是自绘的，不含玩家头像（开放域图片无法直接用于主域 2D 画布之外的地方），如需带头像要在主域另行下载绘制。
 
 ### 验收命令
@@ -505,4 +514,52 @@ void social.share.share({ bestSec, splits, stage: 'campfire' });
 npm run typecheck:wechat        # 源码 tsc（lib 只有 ES2022，无 DOM —— 证明不碰宿主 API）
 npm run typecheck:wechat:test   # 含单测的 tsc
 node --test src/wechat/*.test.ts  # 223 例
+```
+
+## 双场景总装壳与运行壳（`src/app/` + `minigame/`）
+
+一句话：**把五个各自独立、只能被验收脚本驱动的模块库，装成一个能真玩、能双场景来回切、能上报分享、能发到微信小游戏的完整闭环。**
+
+### 模块地图
+
+| 文件 | 职责 |
+| --- | --- |
+| `src/app/SceneManager.ts` | 双场景总控：唯一共享 `WebGLRenderer`、唯一 `CampState`、场景切换（淡出→清理→淡入）、回营带柴、社交 HUD 注入、广告奖励发放 |
+| `src/app/GameApp.ts` | 应用外壳：持有 `AudioManager` / `SocialLayer` / `SceneManager`，跑帧循环，响应 `resize` / `onHide` / `onShow` |
+| `src/app/wechatBoot.ts` | 微信小游戏启动：主屏 `wx.createCanvas()`（WebGL）+ HUD 画布 + 社交浮层画布，触摸转发，`wx.onHide/onShow` 绑音频 |
+| `src/app/SceneManager.test.ts` | 端到端单测：篝火 ⇄ 劈柴全链路 + 来回切 5 次无泄漏 |
+| `src/main.ts` + `index.html` | 浏览器试玩入口（三层画布：3D / HUD / 社交浮层） |
+| `minigame/game.js` `game.json` `project.config.json` | 微信主域启动入口、竖屏与 `openDataContext` 声明、AppID 占位 |
+| `minigame/openDataContext/index.js` | 开放数据域入口，复用 `src/wechat/openDataDomain.ts` 驱动好友守夜榜 |
+
+### 为什么两个场景不能挂同一棵场景图
+
+`src/scene/purity.ts` 的 `FORBIDDEN_SCENE_KEYWORDS` 含 `campfire` / `flame` / `ember` / `篝火` 等；`ChoppingScene` 的任何节点或材质名命中即算污染。所以两个场景各自持有一棵 `THREE.Scene`，**只共享同一个 `WebGLRenderer`**（微信小游戏只有一个主屏 Canvas）。切换 = 销毁旧场景（保留 renderer）+ 新建另一棵场景。
+
+### 切换与转场
+
+- 转场是**纯 WebGL 的黑幕淡变**：独立 `Scene` + `OrthographicCamera` + 半透明 `MeshBasicMaterial`，`renderer.autoClear = false` 叠加渲染，**不依赖 DOM**，微信端同样可用。
+- 「去劈柴」→ 淡出（0.45s）→ 销毁营地场景 → 建劈柴场景 → `checkPurity()` 纯净校验 → `crossfadeBgm('bgm_snow_chop')` → 淡入。
+- 「带着木柴回篝火（+N 根）」→ 淡出 → 销毁劈柴场景 → **先把木柴垛数量回退到进劈柴前的基线再建营地场景**（柴垛立即就位）→ 建完再把 N 根补回 → 场景检测到柴垛变多 → **逐根落垛动画 + `log_drop` 音效**。
+
+### 社交层接入点
+
+营地 HUD 的**左上角**独立一行（不改现有 8 颗底部按钮与右上角火势面板）：
+
+| 入口 | 行为 |
+| --- | --- |
+| 好友守夜榜 | 打开 `SocialLayer` 的开放数据域面板（独立于 HUD 的浮层画布，因为场景每帧 `clearRect` HUD 画布） |
+| 分享名片 | 拉起分享；**阶段 3 木屋解锁后自动携带「暖光北欧小木屋」主视觉文案**（`ShareCardModel.subtitle`） |
+| 看视频领松脂 | 火势低位（`fireRatio <= 0.22`）时才出现；看完（`isEnded === true`）发放松脂并顺带补火 |
+
+### 验收命令
+
+```bash
+pnpm run typecheck:app        # 总装壳 tsc（lib 带 DOM，因为要建 WebGLRenderer）
+pnpm run typecheck:app:test   # 含端到端单测的 tsc
+node --test "src/app/*.test.ts"   # 4 例：全链路 / 广告入口显隐 / 切 5 次无泄漏 / 纯净度违规
+pnpm run dev                  # 浏览器试玩：http://127.0.0.1:<port>/
+pnpm run build                # Web 产物到 dist-web/
+pnpm run verify:app           # 无头 Chrome 实测双场景切换
+pnpm run build:wechat        # 微信工程产物到 minigame/
 ```

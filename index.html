@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>燃薪 Emberwood · 浏览器试玩</title>
+<style>
+  /* 全屏深色底：营地是雪夜，背景必须是夜色，不能有白边。 */
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: #0b0d0c;
+    overflow: hidden;
+    /* 桌面浏览器试玩时禁用文本选中，否则连点 HUD 会拖出蓝色选区。 */
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  /* 三层画布的公共容器：铺满视口，内部全部绝对定位叠放。 */
+  #app {
+    position: fixed;
+    inset: 0;
+    overflow: hidden;
+  }
+  /* #stage（3D 主画布容器）/ #hud（营地 HUD）/ #social（好友榜等社交浮层）
+     三层各自绝对定位、尺寸 100%，靠 DOM 顺序决定叠放次序：
+     stage 在最下，social 在最上。 */
+  #stage, #hud, #social {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 100%;
+  }
+  /* 主 WebGL 画布：铺满 stage。 */
+  #gl {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+  /* HUD 与社交浮层只负责画，不吃指针事件：
+     命中测试由场景在 3D 画布上统一做（见 CampfireScene.handlePointerDown）。 */
+  #hud, #social {
+    pointer-events: none;
+  }
+  /* 启动失败时的可见错误位：默认隐藏，出错后由 src/main.ts 填内容并显示。 */
+  #boot-error {
+    position: absolute;
+    left: 16px;
+    top: 16px;
+    right: 16px;
+    max-height: 60vh;
+    overflow: auto;
+    margin: 0;
+    padding: 12px 14px;
+    border: 1px solid #7a3b2e;
+    border-radius: 8px;
+    background: rgba(24, 14, 12, 0.92);
+    color: #f0c9a8;
+    font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
+    white-space: pre-wrap;
+    z-index: 10;
+  }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "/node_modules/three/build/three.module.js",
+    "three/examples/jsm/": "/node_modules/three/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="app">
+  <!-- 3D 主画布容器 -->
+  <div id="stage">
+    <canvas id="gl"></canvas>
+  </div>
+  <!-- 营地 HUD 2D 画布（场景每帧 clearRect 它） -->
+  <canvas id="hud"></canvas>
+  <!-- 社交浮层 2D 画布（好友榜面板贴在这里，必须独立于 HUD 画布） -->
+  <canvas id="social"></canvas>
+</div>
+<pre id="boot-error" hidden></pre>
+<script type="module" src="./dist-web/main.js"></script>
+</body>
+</html>

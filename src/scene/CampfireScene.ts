@@ -43,6 +43,7 @@ import { createCampfireTextures, type CampfireTextureSet } from './campfire/text
 import {
   computeCampHudLayout,
   hitCampHudAction,
+  hitCampSocialAction,
   mergeCampHudButtons,
   paintCampHud,
   type CampHudAction,
@@ -57,6 +58,8 @@ import type {
   CampHudCanvas,
   CampHudCanvas2D,
   CampInteractAction,
+  CampSocialAction,
+  CampSocialHudSource,
 } from './types.ts';
 
 /** 主场景默认 BGM：温暖炉火北欧弦乐。 */
@@ -83,6 +86,15 @@ class CampfireSceneImpl implements CampfireScene {
   private readonly audio: CampfireSceneOptions['audio'];
   /** 「去劈柴」回调（宿主决定怎么换场景）。 */
   private readonly onGoChopping: (() => void) | undefined;
+  /**
+   * 社交入口来源（好友榜 / 分享 / 看广告）。
+   *
+   * 每帧读一次 `getSocialHud()`，所以「看视频领松脂」这类入口能随火势实时出现 / 消失。
+   * 缺省 = 营地 HUD 上没有任何社交入口。
+   */
+  private readonly socialSource: CampSocialHudSource | null;
+  /** 社交入口点击回调（上层 App 接去开面板 / 拉分享 / 拉广告）。 */
+  private readonly onSocialAction: ((action: CampSocialAction) => void) | undefined;
   /** 营地玩法状态（与劈柴页共享同一实例）。 */
   private readonly campData: CampState;
   /** 营地状态只读桥（对外暴露给主画面 HUD 与劈柴页）。 */
@@ -288,6 +300,9 @@ class CampfireSceneImpl implements CampfireScene {
     this.hudCanvas =
       options.hudCanvas ?? (this.hudOverlay === null ? null : createDomHudCanvas(this.hudOverlay));
     this.hudContext = this.hudCanvas?.getContext('2d') ?? null;
+    // 社交入口：来源与点击回调都由上层注入，缺省 = 营地里没有任何社交入口。
+    this.socialSource = options.social ?? null;
+    this.onSocialAction = options.onSocialAction;
 
     /* --- 指针接线（浏览器环境自动绑定） --------------------------------- */
     const domElement = this.renderer.domElement as HTMLCanvasElement;
@@ -379,13 +394,19 @@ class CampfireSceneImpl implements CampfireScene {
    * 浏览器里场景会自动挂 pointerdown 监听；微信小游戏没有 DOM，
    * 由接入层把触摸坐标转发到这里即可。
    *
-   * 命中顺序：先 HUD 按钮（屏幕空间），再 3D 陈设（吊壶 / 红薯 / 雪狐）。
+   * 命中顺序：先底部 HUD 按钮（屏幕空间），再左上角社交入口，最后 3D 陈设（吊壶 / 红薯 / 雪狐）。
    */
   public handlePointerDown(x: number, y: number): boolean {
     if (this.disposed) return false;
     const hudAction = this.pickHudAction(x, y);
     if (hudAction !== null) {
       return this.runHudAction(hudAction);
+    }
+    // 社交入口：命中就把动作抛给上层，**不再**往下做 3D 拾取。
+    const socialAction = this.pickSocialAction(x, y);
+    if (socialAction !== null) {
+      this.onSocialAction?.(socialAction);
+      return true;
     }
     const action = this.pickInteractAction(x, y);
     if (action === null) return false;
@@ -414,6 +435,18 @@ class CampfireSceneImpl implements CampfireScene {
     // 否则禁用的按钮也会被命中，玩家点了没反应会以为卡住。
     const merged = mergeCampHudButtons(layout, buildCampHudModel(this.campData).buttons);
     return hitCampHudAction(merged, x, y);
+  }
+
+  /**
+   * 社交入口命中测试（屏幕空间）。
+   *
+   * 社交行在**左上角**，和底部按钮行互不相交，所以这里直接用布局里的
+   * `socialButtons` 命中即可；置灰的入口不命中（点了没反应会像卡住）。
+   */
+  private pickSocialAction(x: number, y: number): CampSocialAction | null {
+    const layout = this.hudLayout;
+    if (layout === null) return null;
+    return hitCampSocialAction(layout, x, y);
   }
 
   /** 执行 HUD 按钮动作。 */
@@ -604,7 +637,9 @@ class CampfireSceneImpl implements CampfireScene {
     const height = this.hudViewportHeight;
     if (width <= 0 || height <= 0) return;
 
-    const layout = computeCampHudLayout({ width, height, safeTop: this.hudSafeTop });
+    // 社交入口**每帧**读一次：广告入口要随火势实时出现 / 消失。
+    const social = this.socialSource?.getSocialHud() ?? null;
+    const layout = computeCampHudLayout({ width, height, safeTop: this.hudSafeTop }, social);
     this.hudLayout = layout;
 
     // 清理用设备像素（此刻上下文是恒等变换）。
