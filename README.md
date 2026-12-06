@@ -10,7 +10,12 @@ pnpm test                # node:test 单元测试（Node 22.6+ 原生类型剥�
 pnpm run typecheck       # 核心层 tsc --noEmit
 pnpm run typecheck:scene # 渲染层 tsc（独立 tsconfig，带 DOM lib）
 pnpm run typecheck:all   # 两层一起跑
+
+node scripts/verify-camp.mjs   # 无头浏览器跑营地玩法闭环（20 条断言，退出码即结论）
+node scripts/render-camp.mjs --scene camp --stage 3 --out docs/campfire-scene-stage3.png
 ```
+
+后两条脚本把 `src/scene` 与 `src/game` 的 TypeScript 现场转译成浏览器可加载的 ES Module，再用本机 Chrome 的无头 SwiftShader 打开：`verify-camp.mjs` 在真实场景里点 HUD 与 3D 陈设、读回状态变化；`render-camp.mjs` 截图取景。二者共用 `scripts/lib/headless.mjs`（转译规则只有一处）。
 
 仓库根的 `package.json` / `tsconfig.json` 只承载开发工具链，不参与微信小游戏的运行时分包。渲染层 `src/scene/` 需要 DOM 类型，因此单独使用 `src/scene/tsconfig.json`（`lib: DOM`，`types: []`），核心层 `src/game/` 继续保持零 DOM 依赖。
 
@@ -164,6 +169,8 @@ pnpm run typecheck:all   # 四层 tsc 零错误（root / scene / scene:test / we
 | `src/scene/campfire/audit.ts` | 纯函数自检：期望值推算 + 逐项比对（不 import three，可单测） |
 | `src/scene/campfire/random.ts` | 确定性伪随机（`randomUnit` / `randomUnit2`），保证每次进场画面一致 |
 
+> 营地的**玩法层**（熄灭倒计时、木屋三阶建造、围炉生活与雪狐）见下文「营地玩法层与围炉养成」。
+
 ### 火焰着色器（视觉核心）
 
 - **顶点**：4 倍频 FBM 湍流沿 `-Y` 卷动，叠加径向鼓胀与切向自转；`uWindDirection` + `uWindGust`（阵风 `pow(h, 1.55)`）把火焰顶部按暴风雪方向吹歪，越外层偏得越少。
@@ -176,6 +183,8 @@ pnpm run typecheck:all   # 四层 tsc 零错误（root / scene / scene:test / we
 ![CampfireScene 篝火营地](docs/campfire-scene.png)
 
 上图由本机 Chrome 无头模式（SwiftShader 软件渲染）加载 `createCampfireScene()` 后直接取帧，**用于回归对照与自检**，不等于真机 GPU 的最终观感；真机仍需按目标机型复核帧率与色彩。
+
+现在这张图可以自己复现：`node scripts/render-camp.mjs --scene camp --stage 3 --out docs/campfire-scene-stage3.png`（脚本会把 `src/scene` 与 `src/game` 现场转译成浏览器 ES Module，见「快速开始」）。
 
 渲染链路上踩过、且写进代码注释的三个坑：
 
@@ -208,6 +217,100 @@ pnpm run typecheck:all   # 四层 tsc 零错误（root / scene / scene:test / we
 - 篝火场景与劈柴场景的场景纯净语义相反：`ChoppingScene` 禁止出现 `campfire` / `flame` 等关键词（`src/scene/purity.ts`），而 `CampfireScene` 以篝火为主体，两棵场景图不可混用。
 - 火焰与飘雪为实时着色器，未做低配机型的降级开关；真机需按目标机型复核帧率。
 - **真机回归不在本仓库内完成**：微信小游戏运行壳（`game.js` + `project.config.json`）与 TS→JS 打包链路当前尚未建立（`minigame/` 只有运行时依赖声明），因此画面与音频的真机/模拟器回归需先补齐「运行壳 + 构建链路 + AppID」，再在微信开发者工具中模拟。仓库内现有证据是 `docs/campfire-scene.png`（无头 Chrome + SwiftShader 软件渲染近似）。
+
+## 营地玩法层与围炉养成（`src/game/camp/` + `src/scene/campfire/{cabin,hearth,fox,campHud}.ts`）
+
+一句话：**把「火会不会灭」变成一件有明确时间反馈、且永远不会惩罚玩家的事；把劈出来的柴变成看得见的营地。**
+
+### 模块地图
+
+| 文件 | 职责 |
+| --- | --- |
+| `src/game/camp/config.ts` | 玩法层唯一数值来源：燃烧速度、余烬阈值、天气周期、体力、木屋造价、烹煮与雪狐参数 |
+| `src/game/camp/types.ts` | `CampState` / `CampStateBridge` / `BrewState` / `FoxState` 契约 |
+| `src/game/camp/fireLife.ts` | 纯函数：火势衰减速率、暴风雪与潮雪强度、**熄灭倒计时** `estimateFireRemainingSec`、时间格式化 |
+| `src/game/camp/campState.ts` | 状态机：推进火势/体力/烹煮/雪狐、添柴、存入建材、建造、煮茶、轻抚、禅意开关 |
+| `src/scene/campfire/cabin.ts` | 三阶营地建筑：原木挡风墙 → 暖檐避雪木棚 → 暖光北欧小木屋 |
+| `src/scene/campfire/hearth.ts` | 围炉铁架、吊壶煮茶、烤红薯（茶汤变色、蒸汽、薯皮烤焦） |
+| `src/scene/campfire/fox.ts` | 雪夜小雪狐访客：蹲坐、耳朵抖动、呼吸、尾巴慢摆、轻抚反馈 |
+| `src/scene/campfire/campHud.ts` | 纯 2D HUD 的绘制与命中：篝火页右上火势面板 + 底部按钮行，劈柴页顶部倒计时条 |
+| `src/scene/campfire/campHudBridge.ts` | `CampState` → HUD 模型：倒计时文案、按钮可用态、按钮文案 |
+| `src/scene/campfire/campHudCanvas.ts` | DOM 2D 上下文适配器；微信 `wx.createCanvas()` 可直接喂 `CampHudCanvas` |
+
+分层口径：**玩法数值只在 `src/game/camp/config.ts`**，**渲染几何数值只在 `src/scene/config.ts`**，两处不互相抄，避免双真值源。
+
+### 一、熄灭倒计时与低焦虑解压曲线
+
+- **实时倒计时**：篝火页右上角火势条上方显示「距离熄灭 MM:SS」，劈柴页顶部同款。数值来自 `estimateFireRemainingSec(state)` 的**前向模拟**（1 秒步长）：阈值分段 + 天气时变之下不存在闭式解，模拟比推导更诚实。**禅意模式返回 `Infinity`，HUD 改显「常燃」。**
+- **添柴按钮标秒数**：「添柴 +32s」。标的是**名义值** `CAMP_LIFE.fuelExtensionSec = 32`，不是这次实际多烧的秒数——名义值恒定，玩家才敢形成稳定预期；实际增量另有 `estimateFuelExtensionSec()` 供逻辑使用。
+- **基础燃烧 0.55%/s**：平静天气下满火约 **181.8 秒**（≈3 分钟）见底。
+- **余烬缓燃**：火势低于 25% 自动进入「余烬缓燃（0.65× 衰减）」，把最慌的那段路程拉长，留出 40 秒以上的补救窗。
+- **观火回体力**：营地静止时体力恢复 **1.5×**；木屋阶段 2 再翻一倍（2×）。
+- **禅意无压模式**：关闭熄灭判定，火势自回到底线 0.35；劈柴时木材 **100% 转入建材库**（不再堆柴垛），玩家只管听木裂声与堆垛。
+
+### 二、以火养营：木屋三阶建造线
+
+| 阶段 | 名称 | 造价（建材） | 立现效果 | 长期收益 |
+| --- | --- | --- | --- | --- |
+| 1 | 原木挡风墙 | 12 | 火塘背风面半圈去皮原木栅栏（3 层交错 + 立柱） | 永久降低暴风雪风蚀 **30%** |
+| 2 | 暖檐避雪木棚 | 28 | 火塘侧上方斜顶杉木棚（檐口覆雪、外露椽头） | **免疫潮雪衰减**；营地回体力翻倍 |
+| 3 | 暖光北欧小木屋 | 60 | 交错原木墙板 + 木门 + 暖黄透光小窗 + 檐下暖灯 | 微信分享名片的**永久主视觉背景** |
+
+- 造价按**本阶独立消耗**（12 / 28 / 60，共 100 建材）。
+- 建材来源：柴垛里的富余柴捆或规整方木片 →「存入建材」一键转入建材库。
+- **木料分流开关**：劈柴页顶栏有「木材→柴垛 / 木材→建材」开关——默认劈出来的柴进柴垛（能继续烧），切到「木材→建材」则这根柴直接进建材库（去盖房子）。两种玩法随时切换，不锁死。
+- 每阶在 `CampfireScene` 里**当场立起**：升起 + 缩放回弹的入场动画由 `update(dt)` 推进（注意：三阶模块的 `update` 必须被场景逐帧调用，否则建筑会永远埋在地下）。
+
+### 三、围炉生活与治愈彩蛋
+
+- **吊壶煮茶 / 烤红薯**：火势 > 45% 时可点铁架上的吊壶或红薯开煮（茶 45 秒、红薯 60 秒）；煮好后饮用获得 **120 秒「暖身慢燃」**（燃烧速率 ×0.6）。
+- **雪夜小雪狐**：木屋达到阶段 1 后按固定周期概率出现，蹲在火边打盹（呼吸、耳朵抖动、尾巴慢摆）；轻抚可获得**稀有松脂**（+12% 火势）或**寒橡木段**（+3 建材）。
+- 烹煮只在「火彻底灭了」时暂停进度，不会回退；否则 45 秒的茶在火自然衰减下永远煮不好。
+
+### 数值口径（`src/game/camp/config.ts`）
+
+| 常量 | 值 | 含义 |
+| --- | --- | --- |
+| `burnRatePerSec` | 0.0055 | 基础燃烧速度（满火 ≈ 3 分钟） |
+| `fuelRatioPerLog` / `fuelExtensionSec` | 0.176 / 32 | 单根柴的火势增量与名义延寿秒数（两者互为等式，有单测守着） |
+| `emberThreshold` / `emberDecayMultiplier` | 0.25 / 0.65 | 余烬阈值与余烬衰减倍率 |
+| `stormCycleSec` | 240 | 天气周期（暴风雪与潮雪错峰，都是确定性时间函数） |
+| `blizzardErosionPerSec` / `wetSnowDecayPerSec` | 0.0008 / 0.0006 | 暴风雪风蚀 / 潮雪衰减速率 |
+| `stage1WindReduction` | 0.3 | 挡风墙永久削掉的风蚀比例 |
+| `restRecoveryMultiplier` / `cabinStage2RecoveryMultiplier` | 1.5 / 2 | 观火回体力倍率 / 木棚阶段再翻倍 |
+| `warmBuffDurationSec` / `warmBuffBurnMultiplier` | 120 / 0.6 | 暖身慢燃 Buff 的时长与燃烧倍率 |
+| `brewFireThreshold` | 0.45 | 煮茶 / 烤红薯的最低火势 |
+| `foxSpawnChance` / `foxStaySec` | 0.35 / 45 | 雪狐出现概率与停留时长 |
+
+### 验收命令
+
+```bash
+pnpm test                    # 604 例（game/camp + scene/campfire + 既有模块）
+pnpm run typecheck:all       # 五层 tsc：root / scene / scene:test / wechat / wechat:test
+node scripts/verify-camp.mjs # 20 条无头闭环断言：添柴/分流/建造/禅意/煮茶/轻抚/劈柴页/分流开关
+```
+
+`verify-camp.mjs` 在无头浏览器里加载**真实的** `CampfireScene` / `ChoppingScene`，用真实指针坐标点 HUD 与 3D 陈设，再把状态变化读回来逐条判定——截图只能证明画面长什么样，证明不了点了真会发生事。
+
+### 画面取证
+
+| 截图 | 内容 |
+| --- | --- |
+| ![木屋阶段 1 原木挡风墙](docs/campfire-scene-stage1.png) | 阶段 1：半圈原木栅栏；右上倒计时与火势条，底部按钮行 |
+| ![木屋阶段 2 暖檐避雪木棚](docs/campfire-scene-stage2.png) | 阶段 2：斜顶杉木棚（檐口覆雪、外露椽头） |
+| ![木屋阶段 3 暖光北欧小木屋](docs/campfire-scene-stage3.png) | 阶段 3：原木墙 + 木门 + 暖黄小窗 + 檐灯 |
+| ![雪狐访客](docs/campfire-scene-fox.png) | 雪狐蹲在火边打盹（状态行提示「雪狐在访」） |
+| ![劈柴页倒计时条](docs/chopping-scene-hud.png) | 劈柴页顶部「距熄灭 MM:SS」进度条 +「添柴 +32s」按钮 |
+
+均由 `node scripts/render-camp.mjs`（本机 Chrome 无头 SwiftShader）取帧，**用于回归对照与自检**，不等于真机 GPU 的最终观感。
+
+### 已知边界（如实说明）
+
+- **营地状态目前只在内存里**：仓库没有运行壳，也没有存档层，`src/game/camp/` 不碰 `wx.setStorageSync`；宿主需要自己把 `CampState` 序列化落盘。
+- **倒计时是 1 秒步长的前向模拟**，窗口切换点会有 ≤1 秒误差；这是为了拿到「阈值分段 + 天气时变」下的正确答案而付出的代价。
+- **天气是 240 秒周期的确定性函数**（不是随机数）：玩家能感到「风大要多添柴」，但不会因运气猝死——解压优先于随机性。
+- **微信小游戏没有 DOM**：HUD 走纯 2D 上下文（`CampHudCanvas`），宿主传 `wx.createCanvas()` 的离屏画布即可；浏览器预览会自动叠一层 `pointer-events: none` 的画布。两个场景都提供 `handlePointerDown(x, y)`（画布内 CSS 像素），供无 DOM 宿主转发触摸。
+- **仓库里没有游戏壳层**：`createCampfireScene` / `createChoppingScene` 都是工厂函数，目前由验收脚本驱动，尚无「主循环 + 场景切换 + 存档」的正式入口。
 
 ## 音频子系统（`src/audio/`）
 

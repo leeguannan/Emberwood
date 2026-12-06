@@ -20,6 +20,7 @@ import type {
   HemisphereLight,
   Mesh,
   MeshStandardMaterial,
+  Object3D,
   Scene,
   SpotLight,
   Texture,
@@ -28,6 +29,11 @@ import type {
 } from 'three';
 
 import type { MeshData } from '../game/meshSlicer.ts';
+import type { BrewKind, CampState, CampStateBridge } from '../game/camp/types.ts';
+import type { CampHudCanvas2D } from './campfire/campHud.ts';
+
+export type { BrewKind, CampState, CampStateBridge };
+export type { CampHudCanvas2D };
 
 /* -------------------------------------------------------------------------- */
 /* 贴图库                                                                      */
@@ -210,8 +216,89 @@ export interface StumpPiece {
 }
 
 /* -------------------------------------------------------------------------- */
+/* 雪夜营地建筑 / 围炉生活                                                    */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 木屋三阶的 3D 结构。
+ *
+ * 三阶共用一个根节点：`setStage(n)` 会把 1..n 阶依次立起来（n 小于当前阶段
+ * 时直接切到目标状态），每阶自带入场动画（从地里升起 / 逐块拼起）。
+ */
+export interface CabinStructure {
+  /** 根节点（挂到场景下）。 */
+  readonly group: Group;
+  /** 当前已建成的最高阶段（0 = 空地）。 */
+  readonly stage: number;
+  /** 设置阶段（0..3）。 */
+  setStage(stage: number): void;
+  /** 推进动画。 */
+  update(deltaSeconds: number): void;
+  /** 释放几何体与材质。 */
+  dispose(): void;
+}
+
+/**
+ * 围炉生活的可交互陈设：铁架吊壶 + 炭床边的烤红薯。
+ *
+ * `kettle` / `sweetPotato` 是给射线拾取用的可交互节点，
+ * 点击它们会触发煮茶 / 烤红薯。
+ */
+export interface HearthRig {
+  /** 根节点。 */
+  readonly group: Group;
+  /** 吊壶（可点击）。 */
+  readonly kettle: Object3D;
+  /** 烤红薯（可点击）。 */
+  readonly sweetPotato: Object3D;
+  /** 设置烹煮状态：`null` = 空闲；`progress` 为 0..1 的完成度。 */
+  setBrew(kind: BrewKind | null, progress: number): void;
+  /** 推进动画。 */
+  update(deltaSeconds: number): void;
+  /** 释放几何体与材质。 */
+  dispose(): void;
+}
+
+/** 雪狐访客（蹲在火边打盹的小家伙）。 */
+export interface SnowFox {
+  /** 根节点。 */
+  readonly group: Group;
+  /** 是否在场上。 */
+  readonly visible: boolean;
+  /** 显示 / 隐藏（带淡入淡出）。 */
+  setVisible(visible: boolean): void;
+  /** 轻抚反馈（缩放抖动 + 尾巴摇）。 */
+  pet(): void;
+  /** 推进动画（呼吸、耳朵抖动、尾巴摆动）。 */
+  update(deltaSeconds: number): void;
+  /** 释放几何体与材质。 */
+  dispose(): void;
+}
+
+/* -------------------------------------------------------------------------- */
 /* 对外门面                                                                    */
 /* -------------------------------------------------------------------------- */
+
+/**
+ * 营地 3D 陈设的可交互动作。
+ *
+ * 交互物（吊壶、红薯、雪狐）通过 `userData.interactive` 标记自己，
+ * 拾取命中子网格时沿父链向上回溯找这个标记。
+ */
+export type CampInteractAction = 'brew:tea' | 'brew:sweetPotato' | 'fox:pet';
+
+/**
+ * 营地 HUD 的绘制目标。
+ *
+ * 刻意只声明最小能力：浏览器里可以传普通 `<canvas>`（getContext('2d')），
+ * 微信小游戏里可以传 `wx.createCanvas()` 得到的离屏画布。
+ * 这样 HUD 绘制逻辑在两端完全一致，不需要分叉。
+ */
+export interface CampHudCanvas {
+  readonly width: number;
+  readonly height: number;
+  getContext(contextId: '2d'): import('./campfire/campHud.ts').CampHudCanvas2D | null;
+}
 
 /** 劈柴场景的对外状态。 */
 export type ChoppingScenePhase =
@@ -241,10 +328,28 @@ export interface ChoppingSceneOptions {
   readonly ktx2BaseUrl?: string;
   /** 是否显示 HUD（无 DOM 环境下自动跳过）。 */
   readonly enableHud?: boolean;
+  /**
+   * 营地状态（可选）：劈柴时火照样在烧，劈完的柴要回写营地。
+   *
+   * 传入后，劈柴页顶部会显示「距离熄灭 MM:SS」，倒计时随劈柴页实时推进；
+   * 柴根成根即调用 `camp.reportSplit()` 上报，木材按「木材分流」开关落入
+   * 柴垛或建材库；页面右上角的「添柴 +32s」按钮可以直接给火添柴。
+   */
+  readonly camp?: CampState;
   /** 状态变化回调。 */
   readonly onPhaseChange?: (phase: ChoppingScenePhase) => void;
   /** 场景纯净校验回调：返回 false 表示发现违规对象。 */
   readonly onPurityViolation?: (violations: readonly string[]) => void;
+  /**
+   * 劈柴页 HUD 绘制目标（可选）。
+   *
+   * 传入后会在页面顶部画出「距离熄灭 MM:SS」进度条与添柴提示。
+   * 微信小游戏无 DOM，传入 `wx.createCanvas()` 的离屏画布即可；
+   * 浏览器环境留空则不绘制。
+   */
+  readonly hudCanvas?: CampHudCanvas;
+  /** HUD 顶部安全区高度（刘海 / 胶囊，CSS 像素）。 */
+  readonly safeTop?: number;
 }
 
 /**
@@ -264,6 +369,14 @@ export interface ChoppingScene {
   readonly lastCut: import('./chopping.ts').CutSummary | null;
   /** 帧推进（秒）。 */
   update(deltaSeconds: number): void;
+  /**
+   * 处理一次指针点击（坐标为画布左上角原点的 CSS 像素）。
+   *
+   * 浏览器里场景会自动挂 pointerdown 监听；微信小游戏没有 DOM，
+   * 由接入层把触摸坐标转发到这里即可。命中顶部「添柴 +32s」时只加柴，
+   * 不会触发劈砍。
+   */
+  handlePointerDown(x: number, y: number): boolean;
   /** 尺寸变化。 */
   resize(width?: number, height?: number): void;
   /** 返回营地：触发收工，把所有柴根分批码进金字塔柴垛。 */
@@ -309,6 +422,26 @@ export interface CampfireSceneOptions {
   readonly audio?: CampfireAudioBridge;
   /** 初始存柴数量（决定备柴垛的垛数与层数）。 */
   readonly initialStoredWood?: number;
+  /**
+   * 营地玩法状态（可选）：与劈柴页共享同一份状态。
+   *
+   * 缺省时场景自建一份并通过 `campState` 对外暴露；
+   * 接入方（游戏壳层）负责在两个场景之间传递同一实例。
+   */
+  readonly camp?: CampState;
+  /** 初始营地状态覆盖（存档恢复用；与 `camp` 合并后生效）。 */
+  readonly campState?: Partial<CampState>;
+  /** 是否显示 HUD（无 DOM 环境下自动跳过）。 */
+  readonly enableHud?: boolean;
+  /** HUD 顶部安全区高度（刘海 / 胶囊，CSS 像素）。 */
+  readonly safeTop?: number;
+  /**
+   * 营地 HUD 绘制目标（可选）。
+   *
+   * 缺省时浏览器环境会自动在容器上叠一层 2D 画布（pointer-events: none）；
+   * 微信小游戏无 DOM，由接入层传入 `wx.createCanvas()` 得到的画布。
+   */
+  readonly hudCanvas?: CampHudCanvas;
   /** 运行期错误回调（scope：模块名）。 */
   readonly onError?: (scope: string, message: string) => void;
 }
@@ -362,6 +495,38 @@ export interface CampfireScene {
   readonly storedWoodCount: number;
   /** 设置存柴数量（备柴垛实时增减）。 */
   setStoredWoodCount(count: number): void;
+  /**
+   * 营地玩法状态桥（主画面 HUD 与劈柴页共享同一份状态）。
+   *
+   * 桥只暴露劈柴页需要的最小能力：火势、剩余时间、禅意开关、单根延寿秒数，
+   * 以及「添柴 / 存入建材库 / 上报劈柴产出」三个动作。
+   */
+  readonly camp: CampStateBridge;
+  /** 完整营地状态（建造、烹煮、雪狐、建材库都走它）。 */
+  readonly campState: CampState;
+  /** 当前木屋阶段（0 = 空地，1..3 = 三阶营地建筑）。 */
+  readonly cabinStage: number;
+  /** 建造下一阶木屋；建材不足时返回 false。 */
+  buildNextCabinStage(): boolean;
+  /** 开始围炉烹煮；火势不够时返回 false。 */
+  startBrew(kind: BrewKind): boolean;
+  /** 轻抚雪狐；雪狐不在场时返回 false。 */
+  petFox(): boolean;
+  /** 切换禅意无压模式（关闭熄灭失败判定，木材全转建材）。 */
+  setZenMode(enabled: boolean): void;
+  /** 切换木材分流：false = 柴垛，true = 营地建材库。 */
+  setDivertToTimber(enabled: boolean): void;
+  /**
+   * 处理一次指针点击（坐标为画布左上角原点的 CSS 像素）。
+   *
+   * 浏览器环境会自动绑定 pointerdown；微信小游戏没有 DOM，
+   * 由接入层把触摸坐标转发到这里即可。
+   *
+   * 命中顺序：先 HUD 按钮，再 3D 陈设（吊壶 / 红薯 / 雪狐）。
+   */
+  handlePointerDown(x: number, y: number): boolean;
+  /** 查询某个点下压着哪个可交互陈设（未命中返回 null）。 */
+  pickInteractiveAt(x: number, y: number): CampInteractAction | null;
   /** 切换 BGM（缺省 400ms 交叉淡变）；未接音频桥时为空操作。 */
   switchBgm(key: string, fadeMs?: number): void;
   /** 帧推进（秒）。 */

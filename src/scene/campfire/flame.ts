@@ -83,6 +83,13 @@ export interface CampfireFlame {
   readonly group: Group;
   /** 火焰层数。 */
   readonly layerCount: number;
+  /**
+   * 设置火焰强度（0..1）。
+   *
+   * 篝火主画面的火势（`CampState.fireRatio`）直接驱动这里：火越弱，
+   * 火焰越矮、越窄、越透明；火熄灭（0）时整簇火焰不可见，只剩炭床余烬。
+   */
+  setIntensity(ratio: number): void;
   /** 更新动画（传入累计秒数）。 */
   update(elapsedSeconds: number): void;
   /** 释放几何体与材质。 */
@@ -100,6 +107,10 @@ export function createCampfireFlame(options: { baseY?: number } = {}): CampfireF
   const uniformsList: FlameUniforms[] = [];
   const materials: ShaderMaterial[] = [];
   const geometries: LatheGeometry[] = [];
+  /** 每层的基准不透明度，用于按火势整体压暗。 */
+  const baseOpacities: number[] = [];
+  /** 当前火势强度（0..1），由 `setIntensity` 写入。 */
+  let intensity = 1;
 
   for (let index = 0; index < layerCount; index += 1) {
     const t = layerCount > 1 ? index / (layerCount - 1) : 0;
@@ -128,6 +139,7 @@ export function createCampfireFlame(options: { baseY?: number } = {}): CampfireF
       windGust: CAMPFIRE.windGustHz,
     });
     uniformsList.push(uniforms);
+    baseOpacities.push(style.opacity);
 
     const material = new ShaderMaterial({
       uniforms: uniforms as unknown as Record<string, { value: unknown }>,
@@ -156,13 +168,29 @@ export function createCampfireFlame(options: { baseY?: number } = {}): CampfireF
   return {
     group,
     layerCount,
+    setIntensity(ratio: number): void {
+      intensity = Math.min(1, Math.max(0, ratio));
+    },
     update(elapsedSeconds: number): void {
-      for (const uniforms of uniformsList) {
+      // 火势越弱，火焰越矮越窄越透明；熄灭时整簇火焰不可见，只剩炭床余烬。
+      const heightScale = 0.22 + 0.78 * intensity;
+      const radiusScale = 0.45 + 0.55 * intensity;
+      const opacityScale = Math.pow(intensity, 1.15);
+
+      for (let index = 0; index < uniformsList.length; index += 1) {
+        const uniforms = uniformsList[index];
+        if (!uniforms) continue;
         uniforms.uTime.value = elapsedSeconds;
+        const baseOpacity = baseOpacities[index] ?? 1;
+        uniforms.uOpacity.value = baseOpacity * opacityScale;
       }
       // 整体呼吸：火焰强度随时间缓慢起伏，避免机械重复。
       const breathe = 1 + 0.035 * Math.sin(elapsedSeconds * 2.15);
-      group.scale.set(breathe, 1 + 0.06 * Math.sin(elapsedSeconds * 1.7 + 0.8), breathe);
+      group.scale.set(
+        breathe * radiusScale,
+        (1 + 0.06 * Math.sin(elapsedSeconds * 1.7 + 0.8)) * heightScale,
+        breathe * radiusScale,
+      );
     },
     dispose(): void {
       for (const geometry of geometries) geometry.dispose();

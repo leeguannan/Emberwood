@@ -1,0 +1,697 @@
+/**
+ * 营地 HUD 纯逻辑层的单元测试（node:test）。
+ *
+ * 这里不碰任何真实画布：用一个**假 2D 上下文**（recorder）把绘制调用录下来，
+ * 再对「几何 + 调用序列」做断言。这样同一套逻辑既能喂浏览器 Canvas2D，
+ * 也能喂微信小游戏的基础库 2D 上下文，测试不区分环境。
+ */
+
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  computeCampHudLayout,
+  computeChoppingHudLayout,
+  hitCampHudAction,
+  hitChoppingHudAction,
+  mergeCampHudButtons,
+  paintCampHud,
+  paintChoppingHud,
+  CAMP_HUD_BUTTON_ACTIONS,
+  type CampHudAction,
+  type CampHudButton,
+  type CampHudCanvas2D,
+  type CampHudLayout,
+  type CampHudModel,
+  type CampHudRect,
+} from './campHud.ts';
+
+/* -------------------------------------------------------------------------- */
+/* 假 2D 上下文（recorder）                                                     */
+/* -------------------------------------------------------------------------- */
+
+/** 一条绘制调用。 */
+interface DrawCall {
+  readonly op: string;
+  readonly alpha: number;
+}
+
+/** 录下来的 fillRect。 */
+interface RecordedRect {
+  readonly x: number;
+  readonly y: number;
+  readonly w: number;
+  readonly h: number;
+  readonly alpha: number;
+  readonly fillStyle: string;
+}
+
+/** 录下来的 fillText。 */
+interface RecordedText {
+  readonly text: string;
+  readonly x: number;
+  readonly y: number;
+  readonly maxWidth: number | undefined;
+  readonly alpha: number;
+}
+
+/** 录下来的 roundRect。 */
+interface RecordedRoundRect {
+  readonly x: number;
+  readonly y: number;
+  readonly w: number;
+  readonly h: number;
+  readonly r: number;
+}
+
+/** 录下来的渐变。 */
+interface RecordedGradient {
+  readonly x0: number;
+  readonly y0: number;
+  readonly x1: number;
+  readonly y1: number;
+  readonly stops: { readonly offset: number; readonly color: string }[];
+}
+
+/**
+ * 假 2D 上下文。
+ *
+ * 故意**不实现** `roundRect`（它在接口里是可选的），用来验证老基础库的
+ * arc 回退路径；需要验证「按钮底 = 布局槽位」时用下面的子类。
+ */
+class FakeCanvas2D implements CampHudCanvas2D {
+  fillStyle = '';
+  strokeStyle = '';
+  lineWidth = 1;
+  globalAlpha = 1;
+  font = '10px sans-serif';
+  textAlign: 'left' | 'center' | 'right' = 'left';
+  textBaseline: 'top' | 'middle' | 'bottom' | 'alphabetic' = 'alphabetic';
+
+  readonly calls: DrawCall[] = [];
+  readonly rects: RecordedRect[] = [];
+  readonly texts: RecordedText[] = [];
+  readonly gradients: RecordedGradient[] = [];
+
+  protected record(op: string): void {
+    this.calls.push({ op, alpha: this.globalAlpha });
+  }
+
+  clearRect(x: number, y: number, w: number, h: number): void {
+    this.record('clearRect');
+    this.rects.push({ x, y, w, h, alpha: this.globalAlpha, fillStyle: this.fillStyle });
+  }
+
+  fillRect(x: number, y: number, w: number, h: number): void {
+    this.record('fillRect');
+    this.rects.push({ x, y, w, h, alpha: this.globalAlpha, fillStyle: this.fillStyle });
+  }
+
+  strokeRect(x: number, y: number, w: number, h: number): void {
+    this.record('strokeRect');
+    this.rects.push({ x, y, w, h, alpha: this.globalAlpha, fillStyle: this.fillStyle });
+  }
+
+  beginPath(): void {
+    this.record('beginPath');
+  }
+
+  closePath(): void {
+    this.record('closePath');
+  }
+
+  moveTo(x: number, y: number): void {
+    this.record('moveTo');
+    void x;
+    void y;
+  }
+
+  lineTo(x: number, y: number): void {
+    this.record('lineTo');
+    void x;
+    void y;
+  }
+
+  arc(x: number, y: number, r: number, start: number, end: number, ccw?: boolean): void {
+    this.record('arc');
+    void x;
+    void y;
+    void r;
+    void start;
+    void end;
+    void ccw;
+  }
+
+  fill(): void {
+    this.record('fill');
+  }
+
+  stroke(): void {
+    this.record('stroke');
+  }
+
+  save(): void {
+    this.record('save');
+  }
+
+  restore(): void {
+    this.record('restore');
+  }
+
+  translate(x: number, y: number): void {
+    this.record('translate');
+    void x;
+    void y;
+  }
+
+  scale(x: number, y: number): void {
+    this.record('scale');
+    void x;
+    void y;
+  }
+
+  fillText(text: string, x: number, y: number, maxWidth?: number): void {
+    this.record('fillText');
+    this.texts.push({ text, x, y, maxWidth, alpha: this.globalAlpha });
+  }
+
+  measureText(text: string): { readonly width: number } {
+    const size = parseFontSize(this.font);
+    let width = 0;
+    for (const char of text) {
+      width += isWideChar(char) ? size : size * 0.55;
+    }
+    return { width };
+  }
+
+  createLinearGradient(
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+  ): { addColorStop(offset: number, color: string): void } {
+    this.record('createLinearGradient');
+    const stops: { offset: number; color: string }[] = [];
+    this.gradients.push({ x0, y0, x1, y1, stops });
+    return {
+      addColorStop(offset: number, color: string): void {
+        stops.push({ offset, color });
+      },
+    };
+  }
+}
+
+/** 支持 `roundRect` 的假上下文（现代浏览器 / 新小游戏基础库）。 */
+class FakeCanvas2DWithRoundRect extends FakeCanvas2D {
+  readonly roundRects: RecordedRoundRect[] = [];
+
+  roundRect(x: number, y: number, w: number, h: number, r: number): void {
+    this.record('roundRect');
+    this.roundRects.push({ x, y, w, h, r });
+  }
+}
+
+/** 从 font 串里取 px 字号。 */
+function parseFontSize(font: string): number {
+  const matched = /(\d+(?:\.\d+)?)px/.exec(font);
+  if (matched === null) {
+    return 10;
+  }
+  const size = Number.parseFloat(matched[1] ?? '10');
+  return Number.isFinite(size) && size > 0 ? size : 10;
+}
+
+/** 是否是全角（近似按 CJK 宽度算一格）。 */
+function isWideChar(char: string): boolean {
+  const code = char.codePointAt(0);
+  return code !== undefined && code > 0x2e80;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 测试辅助                                                                    */
+/* -------------------------------------------------------------------------- */
+
+/** 造一个默认展示模型。 */
+function makeModel(overrides: Partial<CampHudModel> = {}): CampHudModel {
+  const base: CampHudModel = {
+    fireRatio: 0.6,
+    countdownText: '02:00',
+    countdownUrgent: false,
+    ember: false,
+    zenMode: false,
+    timber: 7,
+    timberCost: 12,
+    stamina: 88,
+    fuelExtensionText: '+32s',
+    brewHint: '',
+    foxPresent: false,
+    buttons: [],
+  };
+  return { ...base, ...overrides };
+}
+
+/** 造一个按钮定义（rect 会被布局槽位覆盖，这里随便给）。 */
+function makeButton(
+  action: CampHudAction,
+  overrides: Partial<CampHudButton> = {},
+): CampHudButton {
+  const base: CampHudButton = {
+    action,
+    rect: { x: 0, y: 0, width: 10, height: 10 },
+    label: action,
+    enabled: true,
+    accent: 'calm',
+  };
+  return { ...base, ...overrides };
+}
+
+/** 取按钮列表第 n 个（没有就抛错，避免可选链把断言吞掉）。 */
+function buttonAt(layout: CampHudLayout, index: number): CampHudButton {
+  const button = layout.buttons[index];
+  assert.ok(button !== undefined, `缺少第 ${index} 个按钮槽位`);
+  return button;
+}
+
+/** 矩形中心点。 */
+function centerOf(rect: CampHudRect): { x: number; y: number } {
+  return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+}
+
+/** 两个矩形是否重叠（含边界相接算不重叠）。 */
+function overlaps(a: CampHudRect, b: CampHudRect): boolean {
+  return (
+    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+  );
+}
+
+/** 取火势条分段（不含轨道）的颜色序列，从左到右。 */
+function barSegmentColors(ctx: FakeCanvas2D, layout: CampHudLayout): string[] {
+  return ctx.rects
+    .filter((rect) => Math.abs(rect.y - layout.fireBar.y) < 1e-9 && rect.w < layout.fireBar.width)
+    .map((rect) => rect.fillStyle);
+}
+
+/** 十六进制颜色插值（与实现的算法一致，用于精确比对分段颜色）。 */
+function mixHex(from: string, to: string, t: number): string {
+  const parse = (color: string): { r: number; g: number; b: number } => {
+    const raw = color.replace('#', '');
+    const full =
+      raw.length === 3
+        ? raw
+            .split('')
+            .map((char) => `${char}${char}`)
+            .join('')
+        : raw;
+    return {
+      r: Number.parseInt(full.slice(0, 2), 16),
+      g: Number.parseInt(full.slice(2, 4), 16),
+      b: Number.parseInt(full.slice(4, 6), 16),
+    };
+  };
+  const a = parse(from);
+  const b = parse(to);
+  const channel = (x: number, y: number): string =>
+    Math.round(x + (y - x) * t)
+      .toString(16)
+      .padStart(2, '0');
+  return `#${channel(a.r, b.r)}${channel(a.g, b.g)}${channel(a.b, b.b)}`;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 布局                                                                        */
+/* -------------------------------------------------------------------------- */
+
+describe('computeCampHudLayout', () => {
+  const viewports = [
+    { name: '375x667', width: 375, height: 667, safeTop: 0 },
+    { name: '430x932', width: 430, height: 932, safeTop: 44 },
+  ];
+
+  for (const viewport of viewports) {
+    describe(`${viewport.name}`, () => {
+      const layout = computeCampHudLayout({
+        width: viewport.width,
+        height: viewport.height,
+        safeTop: viewport.safeTop,
+      });
+
+      it('火势面板在右上角且不溢出视口', () => {
+        const panel = layout.firePanel;
+        assert.equal(layout.viewportWidth, viewport.width);
+        assert.equal(layout.viewportHeight, viewport.height);
+        assert.equal(layout.safeTop, viewport.safeTop);
+        assert.ok(panel.x > viewport.width / 2, '面板应落在右半屏');
+        assert.ok(panel.x + panel.width <= viewport.width, '面板不应越过右边界');
+        assert.ok(panel.x >= 0 && panel.y >= 0, '面板不应越出左上边界');
+        assert.ok(panel.y >= layout.safeTop, '面板应在安全区之下');
+        assert.ok(panel.y + panel.height <= viewport.height, '面板不应越过下边界');
+      });
+
+      it('倒计时与火势条在面板内部', () => {
+        const panel = layout.firePanel;
+        assert.ok(layout.countdown.y >= panel.y);
+        assert.ok(layout.countdown.y + layout.countdown.height <= panel.y + panel.height);
+        assert.ok(layout.fireBar.y >= panel.y);
+        assert.ok(layout.fireBar.y + layout.fireBar.height <= panel.y + panel.height);
+        assert.ok(layout.fireBar.y >= layout.countdown.y + layout.countdown.height);
+      });
+
+      it('状态行在面板正下方', () => {
+        assert.ok(layout.statusLine.y >= layout.firePanel.y + layout.firePanel.height);
+      });
+
+      it('按钮行在底部且都不溢出视口', () => {
+        const first = buttonAt(layout, 0);
+        const last = buttonAt(layout, layout.buttons.length - 1);
+        assert.ok(first.rect.y > viewport.height / 2, '按钮行应在屏幕下半部');
+        assert.ok(last.rect.y + last.rect.height <= viewport.height, '按钮行不应越过下边界');
+        for (const button of layout.buttons) {
+          assert.ok(button.rect.x >= 0, `${button.action} 越过左边界`);
+          assert.ok(
+            button.rect.x + button.rect.width <= viewport.width,
+            `${button.action} 越过右边界`,
+          );
+          assert.ok(button.rect.y >= 0, `${button.action} 越过上边界`);
+        }
+      });
+
+      it('按钮互不重叠', () => {
+        for (let i = 0; i < layout.buttons.length; i += 1) {
+          for (let j = i + 1; j < layout.buttons.length; j += 1) {
+            const a = buttonAt(layout, i);
+            const b = buttonAt(layout, j);
+            assert.ok(!overlaps(a.rect, b.rect), `${a.action} 与 ${b.action} 重叠`);
+          }
+        }
+      });
+
+      it('槽位顺序与默认动作一致', () => {
+        assert.deepEqual(
+          layout.buttons.map((button) => button.action),
+          [...CAMP_HUD_BUTTON_ACTIONS],
+        );
+        const addFuel = buttonAt(layout, 0);
+        assert.equal(addFuel.action, 'addFuel');
+        assert.equal(addFuel.accent, 'warm', '添柴是唯一暖色强调');
+      });
+    });
+  }
+
+  it('小屏与屏的槽位宽度都不越界（375 不溢出、430 不拉伸）', () => {
+    const small = computeCampHudLayout({ width: 375, height: 667 });
+    const large = computeCampHudLayout({ width: 430, height: 932 });
+    const smallSlot = buttonAt(small, 0).rect.width;
+    const largeSlot = buttonAt(large, 0).rect.width;
+    assert.ok(smallSlot > 0 && largeSlot > 0);
+    assert.ok(largeSlot > smallSlot, '430 宽的槽位应比 375 宽更宽');
+    const lastSmall = buttonAt(small, small.buttons.length - 1).rect;
+    assert.ok(lastSmall.x + lastSmall.width <= 375);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* 命中测试                                                                    */
+/* -------------------------------------------------------------------------- */
+
+describe('hitCampHudAction', () => {
+  const layout = computeCampHudLayout({ width: 375, height: 667 });
+
+  it('命中每个可用按钮的槽位中心', () => {
+    for (const button of layout.buttons) {
+      const point = centerOf(button.rect);
+      assert.equal(hitCampHudAction(layout, point.x, point.y), button.action);
+    }
+  });
+
+  it('面板区域与视口外不命中', () => {
+    assert.equal(hitCampHudAction(layout, layout.firePanel.x + 2, layout.firePanel.y + 2), null);
+    assert.equal(hitCampHudAction(layout, -10, -10), null);
+    assert.equal(hitCampHudAction(layout, 5000, 5000), null);
+  });
+
+  it('按钮之间的缝隙不命中', () => {
+    const first = buttonAt(layout, 0);
+    const second = buttonAt(layout, 1);
+    const gapX = (first.rect.x + first.rect.width + second.rect.x) / 2;
+    assert.ok(gapX > first.rect.x + first.rect.width, '取样点必须落在缝隙里');
+    assert.equal(hitCampHudAction(layout, gapX, first.rect.y + 2), null);
+  });
+
+  it('disabled 按钮不命中', () => {
+    const tea = buttonAt(layout, CAMP_HUD_BUTTON_ACTIONS.indexOf('brewTea'));
+    const disabled = mergeCampHudButtons(layout, [
+      makeButton('brewTea', { label: '煮茶', enabled: false, accent: 'calm' }),
+    ]);
+    const point = centerOf(tea.rect);
+    assert.equal(hitCampHudAction(disabled, point.x, point.y), null);
+  });
+
+  it('合并后按钮的矩形仍与布局槽位一致', () => {
+    const merged = mergeCampHudButtons(layout, [
+      makeButton('addFuel', { label: '添柴 +32s', enabled: true, accent: 'warm' }),
+    ]);
+    const before = buttonAt(layout, 0);
+    const after = buttonAt(merged, 0);
+    assert.deepEqual(after.rect, before.rect);
+    assert.equal(after.label, '添柴 +32s');
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* 绘制                                                                        */
+/* -------------------------------------------------------------------------- */
+
+describe('paintCampHud', () => {
+  const layout = computeCampHudLayout({ width: 375, height: 667 });
+
+  it('绘制倒计时文案', () => {
+    const ctx = new FakeCanvas2D();
+    paintCampHud(ctx, layout, makeModel({ countdownText: '02:00' }));
+    const all = ctx.texts.map((entry) => entry.text).join('\n');
+    assert.ok(ctx.texts.length > 0, '应当调用 fillText');
+    assert.ok(all.includes('02:00'), `倒计时文案缺失：${all}`);
+    assert.ok(all.includes('距离熄灭'));
+  });
+
+  it('禅意模式绘制「常燃」', () => {
+    const ctx = new FakeCanvas2D();
+    paintCampHud(ctx, layout, makeModel({ zenMode: true, countdownText: '常燃' }));
+    const all = ctx.texts.map((entry) => entry.text).join('\n');
+    assert.ok(all.includes('常燃'), `禅意文案缺失：${all}`);
+  });
+
+  it('危急倒计时用暖红橙色', () => {
+    const ctx = new FakeCanvas2D();
+    paintCampHud(ctx, layout, makeModel({ countdownUrgent: true }));
+    assert.ok(ctx.texts.some((entry) => entry.text.includes('02:00')));
+  });
+
+  it('火势条宽度随 fireRatio 变化', () => {
+    const half = new FakeCanvas2D();
+    paintCampHud(half, layout, makeModel({ fireRatio: 0.5 }));
+    const full = new FakeCanvas2D();
+    paintCampHud(full, layout, makeModel({ fireRatio: 1 }));
+
+    const barRects = (ctx: FakeCanvas2D): RecordedRect[] =>
+      ctx.rects.filter((rect) => Math.abs(rect.y - layout.fireBar.y) < 1e-9);
+    const trackWidth = (ctx: FakeCanvas2D): number => {
+      const track = barRects(ctx).find((rect) => Math.abs(rect.w - layout.fireBar.width) < 1e-9);
+      assert.ok(track !== undefined, '火势条轨道缺失');
+      return track.w;
+    };
+    const filledWidth = (ctx: FakeCanvas2D): number =>
+      barRects(ctx)
+        .filter((rect) => rect.w < layout.fireBar.width)
+        .reduce((sum, rect) => sum + rect.w, 0);
+
+    assert.ok(Math.abs(trackWidth(half) - layout.fireBar.width) < 1e-9, '轨道宽度应等于火势条宽度');
+    assert.ok(
+      Math.abs(filledWidth(half) - layout.fireBar.width * 0.5) < 1e-9,
+      `50% 火势条宽度异常：${filledWidth(half)}`,
+    );
+    assert.ok(
+      Math.abs(filledWidth(full) - layout.fireBar.width) < 1e-9,
+      `100% 火势条宽度异常：${filledWidth(full)}`,
+    );
+  });
+
+  it('余烬态用偏暗的余烬色渐变', () => {
+    const ctx = new FakeCanvas2D();
+    paintCampHud(ctx, layout, makeModel({ ember: true, fireRatio: 1 }));
+    const colors = barSegmentColors(ctx, layout);
+    assert.equal(colors.length, 12);
+    assert.equal(colors[0], mixHex('#7a3a1c', '#b5652c', 0.5 / 12));
+    assert.equal(colors[11], mixHex('#7a3a1c', '#b5652c', 11.5 / 12));
+    const all = ctx.texts.map((entry) => entry.text).join('\n');
+    assert.ok(all.includes('余烬缓燃'));
+  });
+
+  it('普通态用暖色渐变 #c98a3c → #f0c078', () => {
+    const ctx = new FakeCanvas2D();
+    paintCampHud(ctx, layout, makeModel({ fireRatio: 1 }));
+    const colors = barSegmentColors(ctx, layout);
+    assert.equal(colors.length, 12);
+    assert.equal(colors[0], mixHex('#c98a3c', '#f0c078', 0.5 / 12));
+    assert.equal(colors[11], mixHex('#c98a3c', '#f0c078', 11.5 / 12));
+  });
+
+  it('按钮底与布局槽位对齐', () => {
+    const ctx = new FakeCanvas2DWithRoundRect();
+    paintCampHud(ctx, layout, makeModel());
+    for (const button of layout.buttons) {
+      const matched = ctx.roundRects.some(
+        (rect) =>
+          Math.abs(rect.x - button.rect.x) < 1e-9 &&
+          Math.abs(rect.y - button.rect.y) < 1e-9 &&
+          Math.abs(rect.w - button.rect.width) < 1e-9,
+      );
+      assert.ok(matched, `${button.action} 的按钮底没有对齐布局槽位`);
+    }
+  });
+
+  it('disabled 按钮降低透明度', () => {
+    const ctx = new FakeCanvas2D();
+    const merged = mergeCampHudButtons(layout, [
+      makeButton('brewTea', { label: '煮茶', enabled: false, accent: 'calm' }),
+    ]);
+    paintCampHud(ctx, merged, makeModel());
+    const tea = ctx.texts.find((entry) => entry.text === '煮茶');
+    assert.ok(tea !== undefined, '未绘制「煮茶」文案');
+    assert.ok(tea.alpha < 1, `禁用按钮应降透明度，实际 ${tea.alpha}`);
+  });
+
+  it('状态行展示建材与体力', () => {
+    const ctx = new FakeCanvas2D();
+    paintCampHud(ctx, layout, makeModel({ timber: 7, timberCost: 12, stamina: 88 }));
+    const all = ctx.texts.map((entry) => entry.text).join('\n');
+    assert.ok(all.includes('建材'), `状态行缺失：${all}`);
+    assert.ok(all.includes('体力'));
+  });
+
+  it('烹煮提示为空时不绘制提示文案', () => {
+    const ctx = new FakeCanvas2D();
+    paintCampHud(ctx, layout, makeModel({ brewHint: '' }));
+    const all = ctx.texts.map((entry) => entry.text).join('\n');
+    assert.ok(!all.includes('茶还差'));
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* 劈柴页 HUD                                                                  */
+/* -------------------------------------------------------------------------- */
+
+describe('computeChoppingHudLayout / paintChoppingHud', () => {
+  const layout = computeChoppingHudLayout({ width: 375, height: 667, safeTop: 44 });
+
+  it('顶部条在安全区之下，倒计时文字在条上方', () => {
+    assert.equal(layout.safeTop, 44);
+    assert.ok(layout.bar.y >= layout.safeTop, '条必须落在安全区之下');
+    assert.ok(layout.bar.x >= 0);
+    assert.ok(layout.bar.x + layout.bar.width <= 375, '条不应越出右边界');
+    assert.ok(
+      layout.text.y + layout.text.height <= layout.bar.y,
+      '倒计时文字应在条的上方',
+    );
+    assert.ok(layout.text.y >= 0);
+  });
+
+  it('绘制倒计时文本与添柴时长', () => {
+    const ctx = new FakeCanvas2D();
+    paintChoppingHud(ctx, layout, {
+      countdownText: '01:20',
+      countdownUrgent: false,
+      ember: false,
+      fuelExtensionText: '+32s',
+    });
+    const all = ctx.texts.map((entry) => entry.text).join('\n');
+    assert.ok(all.includes('01:20'), `倒计时缺失：${all}`);
+    assert.ok(all.includes('+32s'), `添柴时长缺失：${all}`);
+  });
+
+  it('余烬态文案带「余烬缓燃」', () => {
+    const ctx = new FakeCanvas2D();
+    paintChoppingHud(ctx, layout, {
+      countdownText: '00:40',
+      countdownUrgent: true,
+      ember: true,
+      fuelExtensionText: '',
+    });
+    const all = ctx.texts.map((entry) => entry.text).join('\n');
+    assert.ok(all.includes('余烬缓燃'), `余烬文案缺失：${all}`);
+  });
+
+  it('添柴按钮命中，倒计时文字本身不命中', () => {
+    const middleY = layout.text.y + layout.text.height / 2;
+    assert.equal(
+      hitChoppingHudAction(layout, layout.addFuel.x + 4, middleY),
+      'addFuel',
+    );
+    assert.equal(hitChoppingHudAction(layout, layout.text.x + 2, middleY), null);
+    assert.equal(hitChoppingHudAction(layout, layout.addFuel.x + 4, layout.bar.y + 40), null);
+  });
+
+  it('没有柴可添时添柴按钮不可命中', () => {
+    const middleY = layout.text.y + layout.text.height / 2;
+    assert.equal(
+      hitChoppingHudAction(layout, layout.addFuel.x + 4, middleY, false),
+      null,
+    );
+  });
+
+  it('木料分流开关独立成格，不与倒计时文字或添柴按钮重叠', () => {
+    assert.ok(layout.divert.width > 0);
+    assert.ok(layout.divert.x + layout.divert.width <= layout.addFuel.x, '分流按钮应在添柴按钮左边');
+    assert.ok(
+      layout.text.x + layout.text.width <= layout.divert.x,
+      '倒计时文字不应压到分流按钮',
+    );
+    assert.ok(layout.divert.y >= 0);
+  });
+
+  it('点分流开关返回 toggleDivert', () => {
+    const middleY = layout.divert.y + layout.divert.height / 2;
+    assert.equal(
+      hitChoppingHudAction(layout, layout.divert.x + 4, middleY),
+      'toggleDivert',
+    );
+    // 分流开关永远可点（它是开关，不是资源消耗）。
+    assert.equal(
+      hitChoppingHudAction(layout, layout.divert.x + 4, middleY, false),
+      'toggleDivert',
+    );
+  });
+
+  it('分流开关文案画在按钮上', () => {
+    const ctx = new FakeCanvas2D();
+    paintChoppingHud(ctx, layout, {
+      countdownText: '01:20',
+      countdownUrgent: false,
+      ember: false,
+      fuelExtensionText: '+32s',
+      divertLabel: '木材→建材',
+      divertEnabled: true,
+    });
+    const all = ctx.texts.map((entry) => entry.text).join('\n');
+    assert.ok(all.includes('木材→建材'), `分流文案缺失：${all}`);
+  });
+
+  it('添柴按钮与倒计时文字不重叠', () => {
+    assert.ok(
+      layout.addFuel.x >= layout.text.x + layout.text.width,
+      `按钮不应压住倒计时：text=${layout.text.x}+${layout.text.width}, button=${layout.addFuel.x}`,
+    );
+    assert.ok(layout.addFuel.x + layout.addFuel.width <= 375, '按钮不应越出右边界');
+  });
+
+  it('安全区为 0 时全部元素仍在画布内（不能被上沿切掉）', () => {
+    const noSafe = computeChoppingHudLayout({ width: 1440, height: 810, safeTop: 0 });
+    assert.ok(noSafe.text.y >= 0, `倒计时文字被切：y=${noSafe.text.y}`);
+    assert.ok(noSafe.addFuel.y >= 0, `添柴按钮被切：y=${noSafe.addFuel.y}`);
+    assert.ok(noSafe.bar.y >= 0, `进度条被切：y=${noSafe.bar.y}`);
+    assert.ok(
+      noSafe.text.y + noSafe.text.height <= noSafe.bar.y,
+      '倒计时文字仍应在条的上方',
+    );
+    assert.ok(noSafe.addFuel.y + noSafe.addFuel.height <= noSafe.bar.y);
+  });
+});

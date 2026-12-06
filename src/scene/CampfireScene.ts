@@ -18,18 +18,45 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 
+import {
+  advanceCampState,
+  buildNextCabinStage as buildNextCabinStageInState,
+  createCampState,
+  petFox as petFoxInState,
+  setDivertToTimber as setDivertToTimberInState,
+  setZenMode as setZenModeInState,
+  startBrew as startBrewInState,
+  toCampStateBridge,
+} from '../game/camp/campState.ts';
+import type { BrewKind, CampState } from '../game/camp/types.ts';
 import { CAMPFIRE, CAMPFIRE_CAMERA, CAMPFIRE_LIGHTING } from './config.ts';
 import { auditCampfire, computeCampfireExpectations, type CampfireObservations } from './campfire/audit.ts';
+import { createCabinStructure, type CabinStructure } from './campfire/cabin.ts';
 import { createCampPile, type CampPile } from './campfire/campPile.ts';
 import { createCampfireEmbers, type CampfireEmbers } from './campfire/embers.ts';
 import { createCampfireFlame, type CampfireFlame } from './campfire/flame.ts';
 import { createCampfirePit, type CampfirePit } from './campfire/firePit.ts';
+import { createHearthRig, type HearthRig } from './campfire/hearth.ts';
+import { createSnowFox, type SnowFox } from './campfire/fox.ts';
 import { createCampfireSnowfield, type CampfireSnowfield } from './campfire/snowfield.ts';
 import { createCampfireTextures, type CampfireTextureSet } from './campfire/textures.ts';
+import {
+  computeCampHudLayout,
+  hitCampHudAction,
+  mergeCampHudButtons,
+  paintCampHud,
+  type CampHudAction,
+  type CampHudLayout,
+} from './campfire/campHud.ts';
+import { buildCampHudModel } from './campfire/campHudBridge.ts';
+import { createDomHudCanvas } from './campfire/campHudCanvas.ts';
 import type {
   CampfireAuditReport,
   CampfireScene,
   CampfireSceneOptions,
+  CampHudCanvas,
+  CampHudCanvas2D,
+  CampInteractAction,
 } from './types.ts';
 
 /** 主场景默认 BGM：温暖炉火北欧弦乐。 */
@@ -54,11 +81,50 @@ class CampfireSceneImpl implements CampfireScene {
   private readonly moon: THREE.DirectionalLight;
   private readonly hemi: THREE.HemisphereLight;
   private readonly audio: CampfireSceneOptions['audio'];
+  /** 营地玩法状态（与劈柴页共享同一实例）。 */
+  private readonly campData: CampState;
+  /** 营地状态只读桥（对外暴露给主画面 HUD 与劈柴页）。 */
+  private readonly campBridge: CampfireScene['camp'];
+  /** 木屋三阶建筑。 */
+  private readonly cabin: CabinStructure;
+  /** 围炉生活陈设（铁架吊壶 + 烤红薯）。 */
+  private readonly hearth: HearthRig;
+  /** 雪夜小雪狐访客。 */
+  private readonly fox: SnowFox;
+  /** 射线拾取器：点击吊壶 / 红薯 / 雪狐。 */
+  private readonly raycaster = new THREE.Raycaster();
+  /** 拾取用的归一化设备坐标。 */
+  private readonly pointerNdc = new THREE.Vector2();
+  /** HUD 绘制目标（宿主传入或浏览器自建）。 */
+  private readonly hudCanvas: CampHudCanvas | null;
+  /** HUD 2D 上下文（拿不到就不画）。 */
+  private readonly hudContext: CampHudCanvas2D | null;
+  /** 浏览器自建的覆盖画布（销毁时要摘掉）。 */
+  private readonly hudOverlay: HTMLCanvasElement | null;
+  /** HUD 布局（随视口尺寸变化重算）。 */
+  private hudLayout: CampHudLayout | null = null;
+  /** HUD 视口宽（CSS 像素）。 */
+  private hudViewportWidth = 0;
+  /** HUD 视口高（CSS 像素）。 */
+  private hudViewportHeight = 0;
+  /** HUD 画布的设备像素比（浏览器自建覆盖层时 > 1）。 */
+  private hudPixelRatio = 1;
+  /** 顶部安全区高度（刘海 / 胶囊）。 */
+  private readonly hudSafeTop: number;
+  /** 浏览器环境的 pointerdown 监听（dispose 时要摘掉）。 */
+  private onPointerDown: ((event: Event) => void) | null = null;
+  /** 上一次同步到视觉模块的木屋阶段。 */
+  private lastCabinStage = -1;
+  /** 上一次同步到视觉模块的备柴数。 */
+  private lastStoredWood = -1;
+  /** 上一次同步到视觉模块的雪狐在场状态。 */
+  private lastFoxPresent = false;
   private elapsed = 0;
   private disposed = false;
 
   constructor(options: CampfireSceneOptions) {
     this.container = options.container ?? null;
+    this.hudSafeTop = options.safeTop ?? 0;
 
     /* --- 渲染器 --------------------------------------------------------- */
     if (options.renderer) {
@@ -184,8 +250,55 @@ class CampfireSceneImpl implements CampfireScene {
     this.scene.add(this.snowfield.group);
 
     this.pile = createCampPile({});
-    this.pile.setStoredCount(options.initialStoredWood ?? 0);
     this.scene.add(this.pile.group);
+
+    /* --- 营地玩法状态 ---------------------------------------------------- */
+    // 外部传入时用同一实例（劈柴页与主画面共享），否则自建一份。
+    const initialWood = options.campState?.woodStack ?? options.initialStoredWood ?? 0;
+    this.campData = options.camp ?? createCampState({ ...options.campState, woodStack: initialWood });
+    if (options.camp !== undefined && options.campState !== undefined) {
+      Object.assign(this.campData, options.campState);
+    }
+    this.campBridge = toCampStateBridge(this.campData);
+    this.pile.setStoredCount(this.campData.woodStack);
+    this.lastStoredWood = this.campData.woodStack;
+
+    /* --- 营地建筑与围炉生活 ---------------------------------------------- */
+    this.cabin = createCabinStructure({ initialStage: this.campData.cabinStage });
+    this.scene.add(this.cabin.group);
+
+    this.hearth = createHearthRig({});
+    this.scene.add(this.hearth.group);
+
+    this.fox = createSnowFox({});
+    this.fox.setVisible(false);
+    this.scene.add(this.fox.group);
+
+    /* --- 营地 HUD -------------------------------------------------------- */
+    // 宿主传入优先（微信小游戏没有 DOM，传 wx.createCanvas() 的画布）；
+    // 浏览器预览则在容器上叠一层 2D 画布（pointer-events: none，不挡轨道相机）。
+    this.hudOverlay =
+      options.enableHud === false ? null : this.createBrowserHudOverlay();
+    this.hudCanvas =
+      options.hudCanvas ?? (this.hudOverlay === null ? null : createDomHudCanvas(this.hudOverlay));
+    this.hudContext = this.hudCanvas?.getContext('2d') ?? null;
+
+    /* --- 指针接线（浏览器环境自动绑定） --------------------------------- */
+    const domElement = this.renderer.domElement as HTMLCanvasElement;
+    if (typeof domElement.addEventListener === 'function') {
+      this.onPointerDown = (event: Event): void => {
+        const pointer = event as PointerEvent;
+        // 统一用「画布内相对坐标」（微信 onTouchStart 也是这个口径）。
+        const rect =
+          typeof domElement.getBoundingClientRect === 'function'
+            ? domElement.getBoundingClientRect()
+            : null;
+        const left = rect ? rect.left : 0;
+        const top = rect ? rect.top : 0;
+        this.handlePointerDown(pointer.clientX - left, pointer.clientY - top);
+      };
+      domElement.addEventListener('pointerdown', this.onPointerDown);
+    }
 
     /* --- 音频接线 -------------------------------------------------------- */
     this.audio = options.audio;
@@ -221,19 +334,179 @@ class CampfireSceneImpl implements CampfireScene {
     }
   }
 
+  public get camp(): CampfireScene['camp'] {
+    return this.campBridge;
+  }
+
+  public get campState(): CampState {
+    return this.campData;
+  }
+
+  public get cabinStage(): number {
+    return this.campData.cabinStage;
+  }
+
+  public buildNextCabinStage(): boolean {
+    return buildNextCabinStageInState(this.campData) !== null;
+  }
+
+  public startBrew(kind: BrewKind): boolean {
+    return startBrewInState(this.campData, kind);
+  }
+
+  public petFox(): boolean {
+    return petFoxInState(this.campData) !== null;
+  }
+
+  public setZenMode(enabled: boolean): void {
+    setZenModeInState(this.campData, enabled);
+  }
+
+  public setDivertToTimber(enabled: boolean): void {
+    setDivertToTimberInState(this.campData, enabled);
+  }
+
+  /**
+   * 处理一次指针点击（坐标为画布左上角原点的 CSS 像素）。
+   *
+   * 浏览器里场景会自动挂 pointerdown 监听；微信小游戏没有 DOM，
+   * 由接入层把触摸坐标转发到这里即可。
+   *
+   * 命中顺序：先 HUD 按钮（屏幕空间），再 3D 陈设（吊壶 / 红薯 / 雪狐）。
+   */
+  public handlePointerDown(x: number, y: number): boolean {
+    if (this.disposed) return false;
+    const hudAction = this.pickHudAction(x, y);
+    if (hudAction !== null) {
+      return this.runHudAction(hudAction);
+    }
+    const action = this.pickInteractAction(x, y);
+    if (action === null) return false;
+    if (action === 'brew:tea') return this.startBrew('tea');
+    if (action === 'brew:sweetPotato') return this.startBrew('sweetPotato');
+    if (action === 'fox:pet') return this.petFox();
+    return false;
+  }
+
+  /**
+   * 查询某个点下压着哪个可交互陈设（吊壶 / 烤红薯 / 雪狐）。
+   *
+   * 宿主可以用它做「点这里会有反应」的提示光标，也可以用来做自动化验收：
+   * 不用真的点击，先问清楚这个点能不能交互。
+   */
+  public pickInteractiveAt(x: number, y: number): CampInteractAction | null {
+    if (this.disposed) return null;
+    return this.pickInteractAction(x, y);
+  }
+
+  /** HUD 命中测试（屏幕空间）。 */
+  private pickHudAction(x: number, y: number): CampHudAction | null {
+    const layout = this.hudLayout;
+    if (layout === null) return null;
+    // 布局里的槽位不带玩法状态，必须先把模型的可用态合进去——
+    // 否则禁用的按钮也会被命中，玩家点了没反应会以为卡住。
+    const merged = mergeCampHudButtons(layout, buildCampHudModel(this.campData).buttons);
+    return hitCampHudAction(merged, x, y);
+  }
+
+  /** 执行 HUD 按钮动作。 */
+  private runHudAction(action: CampHudAction): boolean {
+    switch (action) {
+      case 'addFuel':
+        return this.campBridge.addFuel();
+      case 'storeTimber':
+        return this.campBridge.storeTimber();
+      case 'buildCabin':
+        return this.buildNextCabinStage();
+      case 'brewTea':
+        return this.startBrew('tea');
+      case 'brewPotato':
+        return this.startBrew('sweetPotato');
+      case 'toggleZen':
+        this.setZenMode(!this.campData.zenMode);
+        return true;
+      case 'petFox':
+        return this.petFox();
+      default:
+        return false;
+    }
+  }
+
+  /** 射线拾取：返回命中的交互动作（未命中返回 null）。 */
+  private pickInteractAction(x: number, y: number): CampInteractAction | null {
+    const element = this.renderer.domElement as HTMLCanvasElement;
+    const rect =
+      typeof element.getBoundingClientRect === 'function'
+        ? element.getBoundingClientRect()
+        : null;
+    const width = rect && rect.width > 0 ? rect.width : element.width || 1;
+    const height = rect && rect.height > 0 ? rect.height : element.height || 1;
+
+    this.pointerNdc.set((x / width) * 2 - 1, -(y / height) * 2 + 1);
+    this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+
+    const targets: THREE.Object3D[] = [this.hearth.kettle, this.hearth.sweetPotato, this.fox.group];
+    const hits = this.raycaster.intersectObjects(targets, true);
+    for (const hit of hits) {
+      const action = findInteractAction(hit.object);
+      if (action !== null) return action;
+    }
+    return null;
+  }
+
   public update(deltaSeconds: number): void {
     if (this.disposed) return;
     const delta = Math.min(0.1, Math.max(0, deltaSeconds));
     this.elapsed += delta;
 
+    // 营地玩法状态推进：火在烧、体力在回（营地观火 1.5x）、烹煮在煮、雪狐可能会来。
+    advanceCampState(this.campData, delta, { resting: true });
+
+    // 火势驱动火焰：越弱越矮越暗，熄灭时整簇火焰不可见。
+    this.flame.setIntensity(this.campData.fireRatio);
     this.flame.update(this.elapsed);
     this.pit.update(this.elapsed);
+    // 火塘暖光随火势变暗（火灭后只剩炭床微光，不至于全黑）。
+    this.pit.light.intensity *= 0.22 + 0.78 * this.campData.fireRatio;
     this.embers.update(this.elapsed);
     this.snowfield.update(this.elapsed);
     this.pile.update(this.elapsed);
 
+    this.syncCampVisuals();
+
+    // 营地陈设的自主动画（升阶入场、蒸汽、火焰轻摆、雪狐呼吸）由各自的
+    // update 推进：不调用它们，建筑会永远埋在地下、雪狐会永远透明。
+    this.cabin.update(delta);
+    this.hearth.update(delta);
+    this.fox.update(delta);
+
+    this.paintCampHudFrame();
+
     this.controls.update();
     this.renderer.render(this.scene, this.camera);
+  }
+
+  /** 把营地状态同步到视觉模块（只在值变化时动手，避免每帧重建几何）。 */
+  private syncCampVisuals(): void {
+    if (this.lastCabinStage !== this.campData.cabinStage) {
+      this.lastCabinStage = this.campData.cabinStage;
+      this.cabin.setStage(this.lastCabinStage);
+    }
+
+    if (this.lastStoredWood !== this.campData.woodStack) {
+      this.lastStoredWood = this.campData.woodStack;
+      this.pile.setStoredCount(this.lastStoredWood);
+    }
+
+    const brew = this.campData.brew;
+    const progress = brew !== null && brew.totalSec > 0 ? brew.elapsedSec / brew.totalSec : 0;
+    this.hearth.setBrew(brew?.kind ?? null, progress);
+
+    const foxPresent = this.campData.fox !== null && this.campData.fox.present;
+    if (foxPresent !== this.lastFoxPresent) {
+      this.lastFoxPresent = foxPresent;
+      this.fox.setVisible(foxPresent);
+    }
   }
 
   public resize(width?: number, height?: number): void {
@@ -258,6 +531,24 @@ class CampfireSceneImpl implements CampfireScene {
     this.camera.updateProjectionMatrix();
     // 火星是屏幕空间点精灵：视口高度变化后必须重算像素缩放，否则会糊成一片。
     this.embers.setPixelScale(this.computePixelScale());
+
+    // HUD 覆盖层：浏览器自建的画布按设备像素比放大，保证文字不发虚。
+    if (this.hudOverlay !== null) {
+      const ratio =
+        typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+      this.hudOverlay.width = Math.max(1, Math.round(w * ratio));
+      this.hudOverlay.height = Math.max(1, Math.round(h * ratio));
+      this.hudOverlay.style.width = `${w}px`;
+      this.hudOverlay.style.height = `${h}px`;
+      this.hudViewportWidth = w;
+      this.hudViewportHeight = h;
+      this.hudPixelRatio = ratio;
+    } else if (this.hudCanvas !== null) {
+      // 宿主画布（微信）：画布自身的宽高就是布局视口。
+      this.hudViewportWidth = this.hudCanvas.width;
+      this.hudViewportHeight = this.hudCanvas.height;
+      this.hudPixelRatio = 1;
+    }
   }
 
   /** 点精灵像素缩放：视口高度 / (2·tan(fov/2))。 */
@@ -265,6 +556,57 @@ class CampfireSceneImpl implements CampfireScene {
     const fovRadians = (this.camera.fov * Math.PI) / 180;
     const height = this.renderer.domElement.height || 540;
     return height / (2 * Math.tan(fovRadians / 2));
+  }
+
+  /**
+   * 浏览器预览用的 HUD 覆盖画布。
+   *
+   * 叠在 WebGL 画布之上、`pointer-events: none`——它只负责"画"，
+   * 命中测试仍然走 `handlePointerDown`（避免 2D 画布吃掉轨道相机的拖拽）。
+   * 没有容器或没有 DOM 时返回 null（微信路径由宿主传入 hudCanvas）。
+   */
+  private createBrowserHudOverlay(): HTMLCanvasElement | null {
+    const container = this.container;
+    if (container === null || typeof document === 'undefined') return null;
+    const overlay = document.createElement('canvas');
+    overlay.style.position = 'absolute';
+    overlay.style.left = '0';
+    overlay.style.top = '0';
+    overlay.style.pointerEvents = 'none';
+    overlay.style.zIndex = '10';
+    if (container.style.position === '' || container.style.position === 'static') {
+      container.style.position = 'relative';
+    }
+    container.appendChild(overlay);
+    return overlay;
+  }
+
+  /** 绘制一帧营地 HUD，并刷新命中用的布局。 */
+  private paintCampHudFrame(): void {
+    const ctx = this.hudContext;
+    if (ctx === null) return;
+    const width = this.hudViewportWidth;
+    const height = this.hudViewportHeight;
+    if (width <= 0 || height <= 0) return;
+
+    const layout = computeCampHudLayout({ width, height, safeTop: this.hudSafeTop });
+    this.hudLayout = layout;
+
+    // 清理用设备像素（此刻上下文是恒等变换）。
+    const canvasWidth = this.hudCanvas?.width ?? width;
+    const canvasHeight = this.hudCanvas?.height ?? height;
+    ctx.clearRect(0, 0, canvasWidth, canvasHeight);
+
+    ctx.save();
+    try {
+      const ratio = this.hudPixelRatio;
+      if (ratio !== 1 && typeof ctx.scale === 'function') {
+        ctx.scale(ratio, ratio);
+      }
+      paintCampHud(ctx, layout, buildCampHudModel(this.campData));
+    } finally {
+      ctx.restore();
+    }
   }
 
   public audit(): CampfireAuditReport {
@@ -303,7 +645,21 @@ class CampfireSceneImpl implements CampfireScene {
     if (this.disposed) return;
     this.disposed = true;
 
+    if (this.onPointerDown !== null) {
+      const domElement = this.renderer.domElement as HTMLCanvasElement;
+      if (typeof domElement.removeEventListener === 'function') {
+        domElement.removeEventListener('pointerdown', this.onPointerDown);
+      }
+      this.onPointerDown = null;
+    }
+    if (this.hudOverlay !== null) {
+      this.hudOverlay.remove();
+    }
+
     this.controls.dispose();
+    this.cabin.dispose();
+    this.hearth.dispose();
+    this.fox.dispose();
     this.pile.dispose();
     this.snowfield.dispose();
     this.embers.dispose();
@@ -322,6 +678,26 @@ class CampfireSceneImpl implements CampfireScene {
 /** 把任意异常转成可读文本。 */
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * 沿父链向上找交互标记。
+ *
+ * 交互物（吊壶、红薯、雪狐）都带 `userData.interactive`；
+ * 拾取命中的是子网格，所以要往上回溯到带标记的祖先。
+ */
+function findInteractAction(object: THREE.Object3D): CampInteractAction | null {
+  let current: THREE.Object3D | null = object;
+  while (current !== null) {
+    const marker = current.userData['interactive'];
+    if (typeof marker === 'string') {
+      if (marker === 'brew:tea' || marker === 'brew:sweetPotato' || marker === 'fox:pet') {
+        return marker;
+      }
+    }
+    current = current.parent;
+  }
+  return null;
 }
 
 /** 创建篝火营地主场景。 */

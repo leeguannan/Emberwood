@@ -1,0 +1,1005 @@
+/**
+ * Emberwood（燃薪）· 营地 HUD 的**纯逻辑层**（布局几何 + 2D 矢量绘制）
+ *
+ * 这一层只做两件事：**算几何** 与 **画矢量**。
+ *
+ * 硬约束（两个运行环境必须共用同一份代码）：
+ * - 不 import three、不 import 任何 wechat 模块、不碰 document / window；
+ * - 只认一个「最小 2D 上下文接口」`CampHudCanvas2D`，
+ *   浏览器（DOM 适配层）与微信小游戏（微信适配层）各自把真实上下文喂进来。
+ *
+ * 为什么要把布局与绘制拆开（与 `src/wechat/rankLayout.ts` / `rankPainter.ts` 同源思路）：
+ * 「看得见的」和「点得到的」必须共用同一套几何，否则会出现「看得见点不着」的按钮。
+ * 所以命中测试 `hitCampHudAction` 与绘制 `paintCampHud` 读的是同一个 `CampHudLayout`，
+ * 上层只负责把状态映射成 `CampHudModel`，不自己另存一份坐标。
+ *
+ * 视觉基调与既有 HUD 一致：深炭底 `#1a1c1a` + 暖火 `#c98a3c` / `#f0c078`
+ * + 米白字 `#e8e2d6` + 静默灰 `#8c8880`，全部纯矢量（rect / arc / line / fillText），
+ * 不依赖任何图片素材，也不依赖 DOM 字体（font 用系统字体栈字符串）。
+ */
+
+/* -------------------------------------------------------------------------- */
+/* 上下文接口                                                                  */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 绘制用到的 2D 上下文子集（不依赖 DOM 类型）。
+ *
+ * 这里的成员取自**两端共同拥有的最小集**：
+ * 浏览器 DOM 的 `CanvasRenderingContext2D` 与微信小游戏的 `WxCanvasContext2D`
+ * 都能直接满足它，因此同一份绘制代码在两端通用，不需要分叉。
+ *
+ * - `textAlign` / `textBaseline` 取 `string`（DOM 与微信的联合类型都比这里宽）；
+ * - `strokeRect` / `translate` / `scale` 声明为可选（微信上下文没有这三个）。
+ */
+export interface CampHudCanvas2D {
+  fillStyle: string;
+  strokeStyle: string;
+  lineWidth: number;
+  globalAlpha: number;
+  font: string;
+  textAlign: string;
+  textBaseline: string;
+  clearRect(x: number, y: number, w: number, h: number): void;
+  fillRect(x: number, y: number, w: number, h: number): void;
+  strokeRect?(x: number, y: number, w: number, h: number): void;
+  beginPath(): void;
+  closePath(): void;
+  moveTo(x: number, y: number): void;
+  lineTo(x: number, y: number): void;
+  arc(x: number, y: number, r: number, start: number, end: number, ccw?: boolean): void;
+  fill(): void;
+  stroke(): void;
+  save(): void;
+  restore(): void;
+  translate?(x: number, y: number): void;
+  scale?(x: number, y: number): void;
+  fillText(text: string, x: number, y: number, maxWidth?: number): void;
+  measureText(text: string): { readonly width: number };
+  createLinearGradient(x0: number, y0: number, x1: number, y1: number): { addColorStop(offset: number, color: string): void };
+  roundRect?(x: number, y: number, w: number, h: number, r: number): void;
+}
+
+/**
+ * 渐变（与最小接口里 `createLinearGradient` 的返回结构一致）。
+ *
+ * 仅作类型占位：HUD 内部**不**使用 CanvasGradient 对象写 `fillStyle`
+ * （最小上下文把 `fillStyle` 定成了 `string`），渐变一律用分段 `fillRect` 插值。
+ */
+export interface CampHudGradient {
+  addColorStop(offset: number, color: string): void;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 类型                                                                        */
+/* -------------------------------------------------------------------------- */
+
+export interface CampHudRect {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export type CampHudAction =
+  | 'addFuel' | 'storeTimber' | 'buildCabin' | 'brewTea' | 'brewPotato' | 'toggleZen'
+  | 'petFox' | 'toggleDivert';
+
+export interface CampHudButton {
+  readonly action: CampHudAction;
+  readonly rect: CampHudRect;
+  readonly label: string;
+  readonly enabled: boolean;
+  /** 视觉强调档：暖（可点的关键动作）/ 静（次要动作）。 */
+  readonly accent: 'warm' | 'calm';
+}
+
+export interface CampHudLayout {
+  readonly viewportWidth: number;
+  readonly viewportHeight: number;
+  readonly safeTop: number;
+  /** 右上角火势面板（含火势条与倒计时）。 */
+  readonly firePanel: CampHudRect;
+  /** 面板内的倒计时文字区。 */
+  readonly countdown: CampHudRect;
+  /** 面板内的火势条。 */
+  readonly fireBar: CampHudRect;
+  /** 面板下方的状态行（建材 / 体力 / 余烬 / 禅意）。 */
+  readonly statusLine: CampHudRect;
+  /** 底部按钮行。 */
+  readonly buttons: readonly CampHudButton[];
+}
+
+/** HUD 展示模型（由上层从 CampState 填充）。 */
+export interface CampHudModel {
+  readonly fireRatio: number; // 0..1
+  readonly countdownText: string; // 'MM:SS'，禅意模式为 '常燃'
+  readonly countdownUrgent: boolean; // 剩余不足 40s
+  readonly ember: boolean; // 余烬缓燃中
+  readonly zenMode: boolean;
+  readonly timber: number; // 营地建材库存量
+  readonly timberCost: number | null; // 下一阶木屋造价；null = 已满级
+  readonly stamina: number; // 0..100
+  readonly fuelExtensionText: string; // 例如 '+32s'
+  readonly brewHint: string; // 烹煮提示；空串 = 无
+  readonly foxPresent: boolean;
+  /** 按钮定义（由上层按状态生成 enabled/label）。 */
+  readonly buttons: readonly CampHudButton[];
+}
+
+export interface CampHudViewport {
+  readonly width: number;
+  readonly height: number;
+  /** 顶部安全区（刘海/胶囊），缺省 0。 */
+  readonly safeTop?: number;
+}
+
+/** 劈柴页顶部的倒计时条布局（单独一套，适配劈柴场景的窄条形）。 */
+export interface ChoppingHudLayout {
+  readonly bar: CampHudRect;
+  readonly text: CampHudRect;
+  /** 「添柴加火」按钮（与倒计时文字同一行的右侧）。 */
+  readonly addFuel: CampHudRect;
+  readonly safeTop: number;
+  /** 木料分流开关：决定新劈出来的柴进柴垛还是直接进建材库。 */
+  readonly divert: CampHudRect;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 配色与常量                                                                  */
+/* -------------------------------------------------------------------------- */
+
+/** 营地 HUD 配色（与游戏内 HUD、榜单面板同一套暖色）。 */
+export const CAMP_HUD_COLORS = {
+  /** 面板底：深炭半透明，让背后的篝火仍透出一点。 */
+  panelFill: 'rgba(26, 28, 26, 0.78)',
+  /** 面板描边：暖火色。 */
+  panelStroke: 'rgba(201, 138, 60, 0.55)',
+  /** 暖火色（主）。 */
+  warm: '#c98a3c',
+  /** 暖火亮色（渐变另一端 / 强调文字）。 */
+  warmLight: '#f0c078',
+  /** 米白字。 */
+  cream: '#e8e2d6',
+  /** 静默灰（次要文字 / 禁用态）。 */
+  quiet: '#8c8880',
+  /** 火势条轨道。 */
+  track: 'rgba(232, 226, 214, 0.14)',
+  /** 余烬色（偏暗）。 */
+  ember: '#7a3a1c',
+  /** 余烬亮色。 */
+  emberLight: '#b5652c',
+  /** 危急倒计时色（暖红橙）。 */
+  urgent: '#e8703a',
+  /** 次要按钮底。 */
+  calmFill: 'rgba(26, 28, 26, 0.66)',
+  /** 次要按钮描边。 */
+  calmStroke: 'rgba(140, 136, 128, 0.42)',
+  /** 强调按钮底。 */
+  warmFill: 'rgba(201, 138, 60, 0.20)',
+} as const;
+
+/** 基准宽度（px）：所有尺寸按 `min(viewport.width, 430) / 430` 缩放。 */
+const BASE_WIDTH = 430;
+
+/** 屏幕左右留白（基准 px）。 */
+const PAD = 12;
+
+/** 火势面板宽度（基准 px）。 */
+const PANEL_WIDTH = 156;
+
+/** 火势面板内边距（基准 px）。 */
+const PANEL_PADDING = 10;
+
+/** 倒计时文字区高度（基准 px）。 */
+const COUNTDOWN_HEIGHT = 28;
+
+/** 倒计时字号（基准 px）。 */
+const COUNTDOWN_FONT = 15;
+
+/** 火势条高度（基准 px）。 */
+const FIRE_BAR_HEIGHT = 8;
+
+/** 火势条渐变的分段数：分段越多越平滑，12 段在 8px 高的条上已经看不出台阶。 */
+const FIRE_BAR_SEGMENTS = 12;
+
+/** 火势条与倒计时之间的间距（基准 px）。 */
+const FIRE_BAR_GAP = 8;
+
+/** 面板内小字（余烬缓燃 / 添柴 +32s）高度（基准 px）。 */
+const PANEL_CAPTION_HEIGHT = 13;
+
+/** 状态行与面板之间的间距（基准 px）。 */
+const STATUS_GAP = 6;
+
+/** 状态行单行高度（基准 px）。 */
+const STATUS_LINE_HEIGHT = 12;
+
+/** 状态行字号（基准 px）。 */
+const STATUS_FONT = 9;
+
+/** 按钮高度（基准 px）。 */
+const BUTTON_HEIGHT = 40;
+
+/** 按钮之间的间距（基准 px）。 */
+const BUTTON_GAP = 6;
+
+/** 按钮行与视口底边的间距（基准 px）。 */
+const BUTTON_BOTTOM_MARGIN = 16;
+
+/** 按钮字号（基准 px）。 */
+const BUTTON_FONT = 11;
+
+/** 最小按钮字号（px）：再窄就交给 fillText 的 maxWidth 挤压。 */
+const MIN_BUTTON_FONT = 9;
+
+/** 系统字体栈（不依赖任何网络字体）。 */
+const FONT_STACK = '"PingFang SC","Microsoft YaHei","Hiragino Sans GB",sans-serif';
+
+/**
+ * 底部按钮行的**默认动作顺序**。
+ *
+ * 这就是规格里那排按钮：添柴 → 存入建材库 → 建造 → 煮茶 → 烤红薯 → 禅意。
+ * `petFox`（轻抚雪狐）**不在行内**：雪狐本人在场景里，点击由 3D 场景承接；
+ * 若上层确实要在 HUD 里放一个雪狐按钮，可通过 `mergeCampHudButtons` 用模型自带的矩形接入。
+ */
+export const CAMP_HUD_BUTTON_ACTIONS: readonly CampHudAction[] = [
+  'addFuel',
+  'storeTimber',
+  'buildCabin',
+  'brewTea',
+  'brewPotato',
+  'toggleZen',
+];
+
+/** 各动作的默认文案（模型会用更具体的文案覆盖，例如「添柴 +32s」）。 */
+const DEFAULT_BUTTON_LABELS: Record<CampHudAction, string> = {
+  addFuel: '添柴',
+  storeTimber: '存入建材',
+  buildCabin: '建造',
+  brewTea: '煮茶',
+  brewPotato: '烤红薯',
+  toggleZen: '禅意',
+  petFox: '轻抚雪狐',
+  toggleDivert: '木材→柴垛',
+};
+
+/* -------------------------------------------------------------------------- */
+/* 布局                                                                        */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 计算营地 HUD 的整屏布局。
+ *
+ * 尺寸全部按 `min(viewport.width, 430)` 缩放：
+ * 375 宽的小屏按 0.87 收窄（不溢出），430 宽的大屏按 1.0 绘制（不拉伸失真），
+ * 更宽的设备（平板/横屏）则把内容区居中并保持 430 上限。
+ *
+ * 槽位分工：
+ * - 右上角：火势面板（倒计时 + 火势条 + 小字），面板下方是状态行；
+ * - 底部：一整行等分槽位，从左到右对应 `CAMP_HUD_BUTTON_ACTIONS`。
+ */
+export function computeCampHudLayout(viewport: CampHudViewport): CampHudLayout {
+  const viewportWidth = Math.max(1, viewport.width);
+  const viewportHeight = Math.max(1, viewport.height);
+  const safeTop = Math.max(0, viewport.safeTop ?? 0);
+  const scale = hudScale(viewportWidth);
+  const contentWidth = Math.min(viewportWidth, BASE_WIDTH);
+  const contentLeft = (viewportWidth - contentWidth) / 2;
+  const pad = PAD * scale;
+
+  // --- 火势面板（右上角） ---------------------------------------------
+  const panelWidth = PANEL_WIDTH * scale;
+  const panelPadding = PANEL_PADDING * scale;
+  const panelHeight =
+    (PANEL_PADDING * 2 + COUNTDOWN_HEIGHT + FIRE_BAR_GAP + FIRE_BAR_HEIGHT + PANEL_CAPTION_HEIGHT) *
+    scale;
+  const panelX = contentLeft + contentWidth - pad - panelWidth;
+  const panelY = safeTop + pad;
+
+  const firePanel: CampHudRect = {
+    x: panelX,
+    y: panelY,
+    width: panelWidth,
+    height: panelHeight,
+  };
+  const countdown: CampHudRect = {
+    x: panelX + panelPadding,
+    y: panelY + panelPadding,
+    width: Math.max(1, panelWidth - panelPadding * 2),
+    height: COUNTDOWN_HEIGHT * scale,
+  };
+  const fireBar: CampHudRect = {
+    x: countdown.x,
+    y: countdown.y + countdown.height + FIRE_BAR_GAP * scale,
+    width: countdown.width,
+    height: FIRE_BAR_HEIGHT * scale,
+  };
+  const statusLine: CampHudRect = {
+    x: panelX,
+    y: panelY + panelHeight + STATUS_GAP * scale,
+    width: panelWidth,
+    height: STATUS_LINE_HEIGHT * 2 * scale,
+  };
+
+  // --- 底部按钮行 ------------------------------------------------------
+  const rowHeight = BUTTON_HEIGHT * scale;
+  const rowTop = viewportHeight - BUTTON_BOTTOM_MARGIN * scale - rowHeight;
+  const gap = BUTTON_GAP * scale;
+  const usable = contentWidth - pad * 2;
+  const count = CAMP_HUD_BUTTON_ACTIONS.length;
+  const slotWidth = Math.max(1, (usable - gap * (count - 1)) / count);
+  const buttons: CampHudButton[] = CAMP_HUD_BUTTON_ACTIONS.map((action, index) => ({
+    action,
+    rect: {
+      x: contentLeft + pad + index * (slotWidth + gap),
+      y: rowTop,
+      width: slotWidth,
+      height: rowHeight,
+    },
+    label: DEFAULT_BUTTON_LABELS[action] ?? action,
+    enabled: true,
+    accent: action === 'addFuel' ? 'warm' : 'calm',
+  }));
+
+  return {
+    viewportWidth,
+    viewportHeight,
+    safeTop,
+    firePanel,
+    countdown,
+    fireBar,
+    statusLine,
+    buttons,
+  };
+}
+
+/**
+ * 劈柴页顶部的倒计时条布局。
+ *
+ * 劈柴页是「专注视角」：屏幕大半被木桩占满，HUD 只能是一条窄窄的顶栏。
+ * 这里给它一套独立的几何：安全区之下一条通栏细条 + 条上方的倒计时文字。
+ */
+export function computeChoppingHudLayout(viewport: CampHudViewport): ChoppingHudLayout {
+  const viewportWidth = Math.max(1, viewport.width);
+  const safeTop = Math.max(0, viewport.safeTop ?? 0);
+  const scale = hudScale(viewportWidth);
+  const contentWidth = Math.min(viewportWidth, BASE_WIDTH);
+  const contentLeft = (viewportWidth - contentWidth) / 2;
+  const pad = PAD * scale;
+
+  const barHeight = 6 * scale;
+  const textHeight = 14 * scale;
+  // 倒计时文字在上、进度条在下：文字的高度要从安全区里先扣掉，
+  // 否则安全区为 0 时文字会被画到画布上沿之外（直接看不见）。
+  const textTop = safeTop + 12 * scale;
+  const barY = textTop + textHeight + 8 * scale;
+
+  // 添柴按钮：与倒计时文字同一行，靠右；文案短，按钮不用太宽。
+  const addFuelWidth = Math.max(64 * scale, contentWidth * 0.26);
+  const addFuelHeight = Math.max(20 * scale, textHeight);
+  const addFuelX = contentLeft + contentWidth - pad - addFuelWidth;
+  // 木料分流开关：添柴按钮左边一格，决定新劈出来的柴进柴垛还是直接进建材库。
+  const divertWidth = Math.max(52 * scale, contentWidth * 0.18);
+  const divertX = addFuelX - 6 * scale - divertWidth;
+
+  return {
+    bar: {
+      x: contentLeft + pad,
+      y: barY,
+      width: Math.max(1, contentWidth - pad * 2),
+      height: barHeight,
+    },
+    text: {
+      x: contentLeft + pad,
+      y: textTop,
+      // 给右侧按钮让位，倒计时文案不与按钮重叠。
+      width: Math.max(1, divertX - (contentLeft + pad) - 6 * scale),
+      height: textHeight,
+    },
+    addFuel: {
+      x: addFuelX,
+      y: textTop,
+      width: addFuelWidth,
+      height: addFuelHeight,
+    },
+    divert: {
+      x: divertX,
+      y: textTop,
+      width: divertWidth,
+      height: addFuelHeight,
+    },
+    safeTop,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* 命中测试                                                                    */
+/* -------------------------------------------------------------------------- */
+
+/** 点是否落在矩形内。 */
+function rectContains(rect: CampHudRect, x: number, y: number): boolean {
+  return x >= rect.x && x <= rect.x + rect.width && y >= rect.y && y <= rect.y + rect.height;
+}
+
+/**
+ * 命中测试：返回被点中的动作，未命中返回 null。
+ *
+ * **禁用的按钮不命中**（`enabled === false` 直接跳过）。
+ * 因为布局里不带玩法状态，上层需要先把 `model.buttons` 合进布局再交给这里
+ * （用 `mergeCampHudButtons`），否则所有槽位都按默认的可用态处理。
+ */
+export function hitCampHudAction(layout: CampHudLayout, x: number, y: number): CampHudAction | null {
+  for (const button of layout.buttons) {
+    if (!button.enabled) {
+      continue;
+    }
+    if (rectContains(button.rect, x, y)) {
+      return button.action;
+    }
+  }
+  return null;
+}
+
+/**
+ * 把模型里的按钮文案 / 可用态合进布局。
+ *
+ * 规则（也是「看得见」与「点得到」一致的根本保证）：
+ * - **矩形一律沿用布局的槽位**，模型的 rect 被忽略；
+ * - 文案、可用态、强调档取模型的；
+ * - 行里没有槽位的动作（例如浮在场景里的「轻抚雪狐」）用模型自带的矩形原样接入。
+ */
+export function mergeCampHudButtons(
+  layout: CampHudLayout,
+  buttons: readonly CampHudButton[],
+): CampHudLayout {
+  if (buttons.length === 0) {
+    return layout;
+  }
+  const overrides = new Map<CampHudAction, CampHudButton>();
+  for (const button of buttons) {
+    overrides.set(button.action, button);
+  }
+
+  const merged: CampHudButton[] = [];
+  for (const slot of layout.buttons) {
+    const override = overrides.get(slot.action);
+    if (override === undefined) {
+      merged.push(slot);
+      continue;
+    }
+    overrides.delete(slot.action);
+    merged.push({
+      ...slot,
+      label: override.label,
+      enabled: override.enabled,
+      accent: override.accent,
+    });
+  }
+  for (const button of buttons) {
+    if (overrides.has(button.action)) {
+      overrides.delete(button.action);
+      merged.push(button);
+    }
+  }
+  return { ...layout, buttons: merged };
+}
+
+/* -------------------------------------------------------------------------- */
+/* 绘制                                                                        */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 绘制营地 HUD。
+ *
+ * 分层（自下而上）：
+ * 1. 火势面板底（深炭半透明 + 暖火描边）；
+ * 2. 倒计时大字（禅意模式画「常燃」，危急态转暖红橙）；
+ * 3. 火势条（轨道 + 暖色渐变；余烬态换成偏暗余烬色）；
+ * 4. 面板小字（余烬缓燃 / 添柴 +32s）；
+ * 5. 状态行（建材 / 体力 + 余烬 / 禅意 / 雪狐在访）；
+ * 6. 烹煮提示（按钮行上方居中）；
+ * 7. 底部按钮行（暖色强调 / 次要 / 禁用降透明度）。
+ */
+export function paintCampHud(ctx: CampHudCanvas2D, layout: CampHudLayout, model: CampHudModel): void {
+  const scale = hudScale(layout.viewportWidth);
+  const merged = mergeCampHudButtons(layout, model.buttons);
+
+  ctx.save();
+  try {
+    paintFirePanel(ctx, layout.firePanel);
+    paintCountdown(ctx, layout.countdown, model, scale);
+    paintFireBar(ctx, layout.fireBar, model);
+    paintPanelCaption(ctx, layout, model, scale);
+    paintStatusLine(ctx, layout.statusLine, model, scale);
+    paintBrewHint(ctx, layout, model, scale);
+    paintButtons(ctx, merged.buttons, scale);
+  } finally {
+    ctx.restore();
+  }
+}
+
+/**
+ * 绘制劈柴页顶部倒计时条。
+ *
+ * 劈柴页没有火势比例（那是营地页的语义），所以这里的条只是**轨道**，
+ * 真正的倒计时由上方的文字承载；余烬态把轨道染成余烬色。
+ */
+export function paintChoppingHud(
+  ctx: CampHudCanvas2D,
+  layout: ChoppingHudLayout,
+  model: {
+    readonly countdownText: string;
+    readonly countdownUrgent: boolean;
+    readonly ember: boolean;
+    readonly fuelExtensionText: string;
+    /** 添柴按钮是否可点（没有柴 / 火已满时置 false）。 */
+    readonly addFuelEnabled?: boolean;
+    /** 木料分流开关文案（缺省不画这个按钮）。 */
+    readonly divertLabel?: string;
+    /** 木料分流是否已切到「进建材库」。 */
+    readonly divertEnabled?: boolean;
+  },
+): void {
+  const scale = layout.bar.width / (BASE_WIDTH - PAD * 2);
+
+  ctx.save();
+  try {
+    // 轨道
+    const radius = layout.bar.height / 2;
+    traceRoundedRect(ctx, layout.bar, radius);
+    ctx.fillStyle = CAMP_HUD_COLORS.track;
+    ctx.fill();
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = model.ember ? 'rgba(181, 101, 44, 0.55)' : 'rgba(140, 136, 128, 0.35)';
+    ctx.stroke();
+
+    // 倒计时文字
+    const text = model.ember ? `余烬缓燃 ${model.countdownText}` : `距熄灭 ${model.countdownText}`;
+    ctx.font = fontOf(Math.max(9, Math.round(11 * scale)), '600');
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = model.countdownUrgent ? CAMP_HUD_COLORS.urgent : CAMP_HUD_COLORS.cream;
+    ctx.fillText(text, layout.text.x, layout.text.y + layout.text.height / 2, layout.text.width);
+
+    // 添柴按钮：单根延寿秒数写进按钮文案（「添柴 +32s」）。
+    const enabled = model.addFuelEnabled !== false;
+    const label =
+      model.fuelExtensionText.length > 0
+        ? `添柴 ${model.fuelExtensionText}`
+        : '添柴';
+    paintButton(
+      ctx,
+      {
+        action: 'addFuel',
+        rect: layout.addFuel,
+        label,
+        enabled,
+        accent: 'warm',
+      },
+      scale,
+    );
+
+    // 木料分流开关：左边一格，写清当前柴去哪儿。
+    if (model.divertLabel !== undefined && model.divertLabel.length > 0) {
+      paintButton(
+        ctx,
+        {
+          action: 'toggleDivert',
+          rect: layout.divert,
+          label: model.divertLabel,
+          enabled: true,
+          accent: model.divertEnabled === true ? 'warm' : 'calm',
+        },
+        scale,
+      );
+    }
+  } finally {
+    ctx.restore();
+  }
+}
+
+/**
+ * 劈柴页命中测试：点到「添柴加火」返回 `addFuel`，其余返回 null。
+ *
+ * 禁用态（没柴可加 / 火已满）不命中——玩家点了没反应会以为卡住。
+ */
+export function hitChoppingHudAction(
+  layout: ChoppingHudLayout,
+  x: number,
+  y: number,
+  addFuelEnabled = true,
+  divertEnabled = true,
+): CampHudAction | null {
+  if (divertEnabled && rectContains(layout.divert, x, y)) return 'toggleDivert';
+  if (!addFuelEnabled) return null;
+  return rectContains(layout.addFuel, x, y) ? 'addFuel' : null;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 分层绘制实现                                                                */
+/* -------------------------------------------------------------------------- */
+
+/** 火势面板底：深炭半透明 + 1px 暖火描边。 */
+function paintFirePanel(ctx: CampHudCanvas2D, panel: CampHudRect): void {
+  const radius = Math.max(4, Math.min(panel.width, panel.height) * 0.16);
+  traceRoundedRect(ctx, panel, radius);
+  ctx.fillStyle = CAMP_HUD_COLORS.panelFill;
+  ctx.fill();
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = CAMP_HUD_COLORS.panelStroke;
+  ctx.stroke();
+}
+
+/** 倒计时大字：禅意模式画「常燃」，危急态转暖红橙。 */
+function paintCountdown(
+  ctx: CampHudCanvas2D,
+  area: CampHudRect,
+  model: CampHudModel,
+  scale: number,
+): void {
+  const text = model.zenMode ? '常燃' : `距离熄灭 ${model.countdownText}`;
+  ctx.font = fontOf(Math.max(10, Math.round(COUNTDOWN_FONT * scale)), '600');
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  if (model.zenMode) {
+    ctx.fillStyle = CAMP_HUD_COLORS.warmLight;
+  } else if (model.countdownUrgent) {
+    ctx.fillStyle = CAMP_HUD_COLORS.urgent;
+  } else {
+    ctx.fillStyle = CAMP_HUD_COLORS.cream;
+  }
+  ctx.fillText(text, area.x, area.y + area.height / 2, area.width);
+}
+
+/**
+ * 火势条：轨道 + 已烧部分。
+ *
+ * 已烧部分用暖色渐变 `#c98a3c → #f0c078`；余烬态换成偏暗的余烬色渐变。
+ * 宽度随 `fireRatio` 线性变化（这是营地页最重要的一个可读信号）。
+ *
+ * **为什么是分段 `fillRect` 而不是 `CanvasGradient`**：
+ * 最小上下文把 `fillStyle` 定成了 `string`，DOM 适配层（`campHudCanvas.ts`）
+ * 与部分小游戏宿主都是按「HUD 只写字符串色值」实现的——把渐变对象塞进
+ * `fillStyle` 要么被适配层收窄掉，要么在老基础库上悄悄失效。
+ * 所以这里用 12 段 `fillRect` 手工插值出同一条渐变：
+ * 视觉等价、跨端零风险，且完全落在最小接口的能力范围内。
+ */
+function paintFireBar(ctx: CampHudCanvas2D, bar: CampHudRect, model: CampHudModel): void {
+  ctx.fillStyle = CAMP_HUD_COLORS.track;
+  ctx.fillRect(bar.x, bar.y, bar.width, bar.height);
+
+  const ratio = clamp01(model.fireRatio);
+  if (ratio <= 0) {
+    return;
+  }
+  const from = model.ember ? CAMP_HUD_COLORS.ember : CAMP_HUD_COLORS.warm;
+  const to = model.ember ? CAMP_HUD_COLORS.emberLight : CAMP_HUD_COLORS.warmLight;
+  const segmentWidth = bar.width / FIRE_BAR_SEGMENTS;
+  const filledWidth = segmentWidth * ratio;
+  for (let index = 0; index < FIRE_BAR_SEGMENTS; index += 1) {
+    if (filledWidth <= 0) {
+      break;
+    }
+    ctx.fillStyle = mixHexColor(from, to, (index + 0.5) / FIRE_BAR_SEGMENTS);
+    ctx.fillRect(bar.x + index * segmentWidth, bar.y, filledWidth, bar.height);
+  }
+}
+
+/** 面板内小字：余烬态显示「余烬缓燃」，否则显示添柴能续多久。 */
+function paintPanelCaption(
+  ctx: CampHudCanvas2D,
+  layout: CampHudLayout,
+  model: CampHudModel,
+  scale: number,
+): void {
+  const text = model.ember
+    ? '余烬缓燃'
+    : model.fuelExtensionText.length > 0
+      ? `添柴 ${model.fuelExtensionText}`
+      : '';
+  if (text.length === 0) {
+    return;
+  }
+  const captionHeight = PANEL_CAPTION_HEIGHT * scale;
+  const y = layout.fireBar.y + layout.fireBar.height + captionHeight / 2;
+  ctx.font = fontOf(Math.max(9, Math.round(9 * scale)));
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = model.ember ? CAMP_HUD_COLORS.emberLight : CAMP_HUD_COLORS.warm;
+  ctx.fillText(text, layout.countdown.x, y, layout.countdown.width);
+}
+
+/** 状态行：建材 / 体力（第一行）+ 余烬 / 禅意 / 雪狐在访（第二行）。 */
+function paintStatusLine(
+  ctx: CampHudCanvas2D,
+  area: CampHudRect,
+  model: CampHudModel,
+  scale: number,
+): void {
+  const lineHeight = STATUS_LINE_HEIGHT * scale;
+  const size = Math.max(9, Math.round(STATUS_FONT * scale));
+  const costText = model.timberCost === null ? '' : `/${Math.round(model.timberCost)}`;
+  const main = `建材 ${Math.round(model.timber)}${costText} · 体力 ${Math.round(model.stamina)}`;
+
+  const flags: string[] = [];
+  if (model.ember) {
+    flags.push('余烬');
+  }
+  if (model.zenMode) {
+    flags.push('禅意');
+  }
+  if (model.foxPresent) {
+    flags.push('雪狐在访');
+  }
+
+  ctx.font = fontOf(size);
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = CAMP_HUD_COLORS.quiet;
+  ctx.fillText(main, area.x, area.y + lineHeight / 2, area.width);
+  if (flags.length > 0) {
+    ctx.fillText(flags.join(' · '), area.x, area.y + lineHeight * 1.5, area.width);
+  }
+}
+
+/** 烹煮提示：按钮行上方居中的一句话（如「茶还差 12 秒」）。 */
+function paintBrewHint(
+  ctx: CampHudCanvas2D,
+  layout: CampHudLayout,
+  model: CampHudModel,
+  scale: number,
+): void {
+  if (model.brewHint.length === 0) {
+    return;
+  }
+  const rowTop = layout.buttons[0]?.rect.y ?? layout.viewportHeight - 70;
+  ctx.font = fontOf(Math.max(9, Math.round(10 * scale)));
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = CAMP_HUD_COLORS.quiet;
+  ctx.fillText(model.brewHint, layout.viewportWidth / 2, rowTop - 12 * scale, layout.viewportWidth);
+}
+
+/** 底部按钮行。 */
+function paintButtons(
+  ctx: CampHudCanvas2D,
+  buttons: readonly CampHudButton[],
+  scale: number,
+): void {
+  for (const button of buttons) {
+    paintButton(ctx, button, scale);
+  }
+}
+
+/** 单个按钮：圆角底 + 描边 + 居中文案（最多两行）。 */
+function paintButton(ctx: CampHudCanvas2D, button: CampHudButton, scale: number): void {
+  const rect = button.rect;
+  const radius = Math.max(4, Math.min(rect.width, rect.height) * 0.22);
+
+  ctx.save();
+  try {
+    if (!button.enabled) {
+      // 禁用态：整体降透明度。
+      ctx.globalAlpha = 0.42;
+    }
+
+    traceRoundedRect(ctx, rect, radius);
+    ctx.fillStyle = button.accent === 'warm' ? CAMP_HUD_COLORS.warmFill : CAMP_HUD_COLORS.calmFill;
+    ctx.fill();
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = button.accent === 'warm' ? CAMP_HUD_COLORS.warm : CAMP_HUD_COLORS.calmStroke;
+    ctx.stroke();
+
+    if (button.label.length === 0) {
+      return;
+    }
+
+    const baseSize = Math.max(MIN_BUTTON_FONT, Math.round(BUTTON_FONT * scale));
+    const fitted = fitLabel(ctx, button.label, rect.width - 8 * scale, baseSize);
+    ctx.font = fontOf(fitted.size);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    if (!button.enabled) {
+      ctx.fillStyle = CAMP_HUD_COLORS.quiet;
+    } else {
+      ctx.fillStyle = button.accent === 'warm' ? CAMP_HUD_COLORS.warmLight : CAMP_HUD_COLORS.cream;
+    }
+
+    const lineHeight = fitted.size * 1.15;
+    const total = fitted.lines.length * lineHeight;
+    const first = rect.y + (rect.height - total) / 2 + lineHeight / 2;
+    for (let index = 0; index < fitted.lines.length; index += 1) {
+      const line = fitted.lines[index];
+      if (line === undefined) {
+        continue;
+      }
+      ctx.fillText(line, rect.x + rect.width / 2, first + index * lineHeight, rect.width - 6 * scale);
+    }
+  } finally {
+    ctx.restore();
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* 文字排布                                                                    */
+/* -------------------------------------------------------------------------- */
+
+/** 排好的文案：行数组 + 实际字号。 */
+interface FittedLabel {
+  readonly lines: readonly string[];
+  readonly size: number;
+}
+
+/**
+ * 让文案塞进给定宽度。
+ *
+ * 策略：单行放不下就拆两行（优先在空格或左括号处拆，否则从中点拆），
+ * 还是放不下就缩字号（下限 `MIN_BUTTON_FONT`），最后交给 `fillText` 的
+ * `maxWidth` 兜底挤压——宁可字挤一点，也不允许按钮文字溢出到邻居身上。
+ */
+function fitLabel(
+  ctx: CampHudCanvas2D,
+  label: string,
+  maxWidth: number,
+  baseSize: number,
+): FittedLabel {
+  const parts = splitLabel(label);
+  const first = parts[0] ?? label;
+  const second = parts[1];
+
+  ctx.font = fontOf(baseSize);
+  if (measureWidth(ctx, label) <= maxWidth) {
+    return { lines: [label], size: baseSize };
+  }
+  if (
+    second !== undefined &&
+    measureWidth(ctx, first) <= maxWidth &&
+    measureWidth(ctx, second) <= maxWidth
+  ) {
+    return { lines: [first, second], size: baseSize };
+  }
+
+  for (let size = baseSize - 1; size >= MIN_BUTTON_FONT; size -= 1) {
+    ctx.font = fontOf(size);
+    if (measureWidth(ctx, label) <= maxWidth) {
+      return { lines: [label], size };
+    }
+    if (
+      second !== undefined &&
+      measureWidth(ctx, first) <= maxWidth &&
+      measureWidth(ctx, second) <= maxWidth
+    ) {
+      return { lines: [first, second], size };
+    }
+  }
+
+  ctx.font = fontOf(MIN_BUTTON_FONT);
+  return { lines: second === undefined ? [label] : [first, second], size: MIN_BUTTON_FONT };
+}
+
+/**
+ * 把文案拆成两行。
+ *
+ * 拆分点优先级：空格 → 左括号 → 中点（按码点，避免劈开代理对）。
+ */
+function splitLabel(label: string): string[] {
+  const chars = Array.from(label);
+  if (chars.length < 2) {
+    return [label];
+  }
+  const spaceIndex = chars.indexOf(' ');
+  if (spaceIndex > 0 && spaceIndex < chars.length - 1) {
+    return [chars.slice(0, spaceIndex).join(''), chars.slice(spaceIndex + 1).join('')];
+  }
+  const bracketIndex = chars.findIndex((char) => char === '（' || char === '(');
+  if (bracketIndex > 0 && bracketIndex < chars.length - 1) {
+    return [chars.slice(0, bracketIndex).join(''), chars.slice(bracketIndex).join('')];
+  }
+  const half = Math.floor(chars.length / 2);
+  return [chars.slice(0, half).join(''), chars.slice(half).join('')];
+}
+
+/* -------------------------------------------------------------------------- */
+/* 路径工具                                                                    */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 描一个圆角矩形路径。
+ *
+ * 有 `roundRect` 就用（浏览器新版本），没有就退回 arc 拼的等价写法——
+ * 小游戏老机型的基础库不一定有 `roundRect`，走回退路径更稳。
+ */
+function traceRoundedRect(ctx: CampHudCanvas2D, rect: CampHudRect, radius: number): void {
+  const r = Math.max(0, Math.min(radius, rect.width / 2, rect.height / 2));
+  if (typeof ctx.roundRect === 'function') {
+    ctx.roundRect(rect.x, rect.y, rect.width, rect.height, r);
+    return;
+  }
+  if (r <= 0) {
+    ctx.beginPath();
+    ctx.moveTo(rect.x, rect.y);
+    ctx.lineTo(rect.x + rect.width, rect.y);
+    ctx.lineTo(rect.x + rect.width, rect.y + rect.height);
+    ctx.lineTo(rect.x, rect.y + rect.height);
+    ctx.closePath();
+    return;
+  }
+  const { x, y, width, height } = rect;
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + width - r, y);
+  ctx.arc(x + width - r, y + r, r, -Math.PI / 2, 0, false);
+  ctx.lineTo(x + width, y + height - r);
+  ctx.arc(x + width - r, y + height - r, r, 0, Math.PI / 2, false);
+  ctx.lineTo(x + r, y + height);
+  ctx.arc(x + r, y + height - r, r, Math.PI / 2, Math.PI, false);
+  ctx.lineTo(x, y + r);
+  ctx.arc(x + r, y + r, r, Math.PI, (Math.PI * 3) / 2, false);
+  ctx.closePath();
+}
+
+/* -------------------------------------------------------------------------- */
+/* 小工具                                                                      */
+/* -------------------------------------------------------------------------- */
+
+/** 缩放系数：以 430 宽为基准，小屏等比收窄，大屏封顶。 */
+function hudScale(viewportWidth: number): number {
+  return Math.min(Math.max(1, viewportWidth), BASE_WIDTH) / BASE_WIDTH;
+}
+
+/** 字体串（系统字体栈，不依赖任何网络字体）。 */
+function fontOf(size: number, weight?: '600' | '700'): string {
+  return weight === undefined ? `${size}px ${FONT_STACK}` : `${weight} ${size}px ${FONT_STACK}`;
+}
+
+/** 量一段文字的宽度。 */
+function measureWidth(ctx: CampHudCanvas2D, text: string): number {
+  const measured = ctx.measureText(text).width;
+  return Number.isFinite(measured) ? measured : 0;
+}
+
+/**
+ * 在两个十六进制颜色之间线性插值。
+ *
+ * 只支持 `#rgb` / `#rrggbb` 两种写法（调色板里用到的都是这两种）。
+ */
+function mixHexColor(from: string, to: string, t: number): string {
+  const a = parseHexColor(from);
+  const b = parseHexColor(to);
+  const ratio = Math.min(1, Math.max(0, t));
+  const channel = (x: number, y: number): string =>
+    Math.round(x + (y - x) * ratio)
+      .toString(16)
+      .padStart(2, '0');
+  return `#${channel(a.r, b.r)}${channel(a.g, b.g)}${channel(a.b, b.b)}`;
+}
+
+/** 解析十六进制颜色。 */
+function parseHexColor(color: string): { readonly r: number; readonly g: number; readonly b: number } {
+  const raw = color.replace('#', '').trim();
+  const full =
+    raw.length === 3
+      ? raw
+          .split('')
+          .map((char) => `${char}${char}`)
+          .join('')
+      : raw;
+  const parse = (slice: string): number => {
+    const value = Number.parseInt(slice, 16);
+    return Number.isFinite(value) ? value : 0;
+  };
+  return {
+    r: parse(full.slice(0, 2)),
+    g: parse(full.slice(2, 4)),
+    b: parse(full.slice(4, 6)),
+  };
+}
+
+/** 夹取到 0..1（NaN 归零）。 */
+function clamp01(value: number): number {
+  if (!Number.isFinite(value)) {
+    return 0;
+  }
+  return Math.min(1, Math.max(0, value));
+}

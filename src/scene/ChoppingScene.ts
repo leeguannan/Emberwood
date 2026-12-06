@@ -11,8 +11,22 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 
+import {
+  advanceCampState,
+  setDivertToTimber as setDivertToTimberInState,
+  toCampStateBridge,
+} from '../game/camp/campState.ts';
+import type { CampState, CampStateBridge } from '../game/camp/types.ts';
 import { createChoppingController, type ChoppingController, type CutSummary } from './chopping.ts';
 import { CAMERA, MATERIALS, PILE, STUMP } from './config.ts';
+import {
+  computeChoppingHudLayout,
+  hitChoppingHudAction,
+  paintChoppingHud,
+  type ChoppingHudLayout,
+} from './campfire/campHud.ts';
+import { createDomHudCanvas } from './campfire/campHudCanvas.ts';
+import { buildChoppingHudModel } from './campfire/campHudBridge.ts';
 import { createEnvironment } from './environment.ts';
 import { createHud, type Hud } from './hud.ts';
 import { createLocalGeometry } from './meshDataAdapter.ts';
@@ -24,6 +38,8 @@ import { collectPurityViolations, type PurityNode } from './purity.ts';
 import { createStumpMeshData } from './stumpGeometry.ts';
 import { createTextureLibrary } from './textures.ts';
 import type {
+  CampHudCanvas,
+  CampHudCanvas2D,
   ChoppingScene,
   ChoppingSceneOptions,
   ChoppingScenePhase,
@@ -79,10 +95,28 @@ class ChoppingSceneImpl implements ChoppingScene {
   /** 右侧预置的 5→4→3→2→1 交错金字塔柴垛。 */
   private readonly prebuiltPile: PrebuiltPileResult;
   private readonly onPurityViolation: ((violations: readonly string[]) => void) | undefined;
+  /** 营地状态（与篝火页共享同一份，劈柴时火照样在烧）。 */
+  private readonly campState: CampState | null;
+  /** 营地只读桥（劈柴页用得上添柴 / 倒计时）。 */
+  private readonly campBridge: CampStateBridge | null;
+  /** HUD 绘制目标（宿主传入优先，浏览器自建覆盖层次之）。 */
+  private hudCanvas: CampHudCanvas | null = null;
+  private hudContext: CampHudCanvas2D | null = null;
+  private hudOverlay: HTMLCanvasElement | null = null;
+  private hudLayout: ChoppingHudLayout | null = null;
+  private hudViewportWidth = 0;
+  private hudViewportHeight = 0;
+  private hudPixelRatio = 1;
+  private readonly hudSafeTop: number;
+  /** 已上报劈柴产出的成根数量（增量上报，避免重复计数）。 */
+  private reportedRoots = 0;
   private disposed = false;
 
   constructor(options: ChoppingSceneOptions) {
     this.container = options.container ?? null;
+    this.hudSafeTop = options.safeTop ?? 0;
+    this.campState = options.camp ?? null;
+    this.campBridge = this.campState === null ? null : toCampStateBridge(this.campState);
 
     /* --- 渲染器 --------------------------------------------------------- */
     if (options.renderer) {
@@ -238,11 +272,20 @@ class ChoppingSceneImpl implements ChoppingScene {
       }
     }
 
+    /* --- 劈柴页顶部倒计时 HUD（营地火势） --------------------------------- */
+    // 宿主传入画布优先（微信小游戏没有 DOM）；浏览器预览则在容器上叠一层
+    // pointer-events:none 的 2D 画布——它只负责画，命中仍走 handlePointerDown。
+    this.hudOverlay =
+      options.enableHud === false ? null : this.createBrowserHudOverlay();
+    this.hudCanvas =
+      options.hudCanvas ?? (this.hudOverlay === null ? null : createDomHudCanvas(this.hudOverlay));
+    this.hudContext = this.hudCanvas?.getContext('2d') ?? null;
+
     /* --- 输入 ------------------------------------------------------------ */
     this.renderer.domElement.addEventListener('pointermove', this.handlePointerMove, {
       passive: true,
     });
-    this.renderer.domElement.addEventListener('pointerdown', this.handlePointerDown, {
+    this.renderer.domElement.addEventListener('pointerdown', this.onPointerDownEvent, {
       passive: true,
     });
 
@@ -259,21 +302,72 @@ class ChoppingSceneImpl implements ChoppingScene {
     this.controller.handlePointerMove(x, y);
   };
 
-  private readonly handlePointerDown = (event: PointerEvent): void => {
+  private readonly onPointerDownEvent = (event: PointerEvent): void => {
     if (this.disposed) return;
     this.hud?.markInteraction();
-    const { x, y } = this.toNdc(event);
-    this.controller.handlePointerDown(x, y);
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.handleCanvasPointerDown(event.clientX - rect.left, event.clientY - rect.top);
   };
 
+  /**
+   * 处理一次指针点击（坐标为画布左上角原点的 CSS 像素）。
+   *
+   * 浏览器里场景会自动挂 pointerdown 监听；微信小游戏没有 DOM，
+   * 由接入层把触摸坐标转发到这里即可。
+   *
+   * 命中顺序：先顶部 HUD（倒计时条旁的「添柴 +32s」），再劈砍控制器。
+   */
+  public handlePointerDown(x: number, y: number): boolean {
+    if (this.disposed) return false;
+    this.hud?.markInteraction();
+    return this.handleCanvasPointerDown(x, y);
+  }
+
+  /** 画布坐标 → HUD 命中 / 劈砍派发。 */
+  private handleCanvasPointerDown(x: number, y: number): boolean {
+    // HUD 优先：点到「添柴加火」就不该触发劈砍。
+    if (this.handleHudPointerDown(x, y)) return true;
+    const { x: ndcX, y: ndcY } = this.toNdcFromCanvas(x, y);
+    this.controller.handlePointerDown(ndcX, ndcY);
+    return true;
+  }
+
+  /**
+   * 处理劈柴页 HUD 的点击。
+   *
+   * 命中「添柴加火」→ 从备柴垛取一根柴加火（按钮上标着单根延寿秒数）；
+   * 命中返回 true，调用方就不再往下派发给劈砍控制器。
+   */
+  private handleHudPointerDown(localX: number, localY: number): boolean {
+    const layout = this.hudLayout;
+    const bridge = this.campBridge;
+    if (layout === null || bridge === null) return false;
+
+    const model = buildChoppingHudModel(this.campState as CampState);
+    const action = hitChoppingHudAction(layout, localX, localY, model.addFuelEnabled);
+    if (action === 'toggleDivert') {
+      setDivertToTimberInState(this.campState as CampState, !model.divertEnabled);
+      return true;
+    }
+    if (action !== 'addFuel') return false;
+    bridge.addFuel();
+    return true;
+  }
+
   private toNdc(event: PointerEvent): { x: number; y: number } {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    return this.toNdcFromCanvas(event.clientX - rect.left, event.clientY - rect.top);
+  }
+
+  /** 画布内 CSS 像素 → NDC。 */
+  private toNdcFromCanvas(x: number, y: number): { x: number; y: number } {
     const element = this.renderer.domElement;
     const rect = element.getBoundingClientRect();
     const width = rect.width || element.clientWidth || 1;
     const height = rect.height || element.clientHeight || 1;
     return {
-      x: ((event.clientX - rect.left) / width) * 2 - 1,
-      y: -((event.clientY - rect.top) / height) * 2 + 1,
+      x: (x / width) * 2 - 1,
+      y: -(y / height) * 2 + 1,
     };
   }
 
@@ -283,8 +377,87 @@ class ChoppingSceneImpl implements ChoppingScene {
 
   public update(deltaSeconds: number): void {
     if (this.disposed) return;
+    // 营地火势在劈柴时照样往下走——倒计时必须是真的，不能是冻结的数字。
+    this.advanceCamp(deltaSeconds);
     this.controller.update(deltaSeconds);
+    this.paintChoppingHudFrame();
     this.renderer.render(this.scene, this.camera);
+  }
+
+  /** 推进营地状态并把成根的柴上报给营地（备柴垛 +1 或建材 +1）。 */
+  private advanceCamp(deltaSeconds: number): void {
+    const state = this.campState;
+    if (state === null) return;
+    advanceCampState(state, deltaSeconds);
+    // 成根的柴才进柴垛：成根数增加多少就上报多少。
+    const roots = this.controller.pieces.reduce(
+      (total, piece) => total + (piece.kind === 'root' ? 1 : 0),
+      0,
+    );
+    if (roots > this.reportedRoots) {
+      const gained = roots - this.reportedRoots;
+      this.reportedRoots = roots;
+      for (let index = 0; index < gained; index += 1) {
+        this.campBridge?.reportSplit();
+      }
+    } else if (roots < this.reportedRoots) {
+      this.reportedRoots = roots;
+    }
+  }
+
+  /**
+   * 绘制劈柴页顶部的倒计时条与「添柴 +32s」按钮。
+   *
+   * 倒计时是低压力解压的核心反馈：它不是威胁提示，而是「还够烧多久」的温柔提醒。
+   */
+  private paintChoppingHudFrame(): void {
+    const ctx = this.hudContext;
+    const state = this.campState;
+    if (ctx === null || state === null) return;
+    const width = this.hudViewportWidth;
+    const height = this.hudViewportHeight;
+    if (width <= 0 || height <= 0) return;
+
+    const layout = computeChoppingHudLayout({ width, height, safeTop: this.hudSafeTop });
+    this.hudLayout = layout;
+
+    const canvasWidth = this.hudCanvas?.width ?? width;
+    const canvasHeight = this.hudCanvas?.height ?? height;
+    ctx.clearRect(0, 0, canvasWidth, canvasHeight);
+
+    ctx.save();
+    try {
+      const ratio = this.hudPixelRatio;
+      if (ratio !== 1 && typeof ctx.scale === 'function') {
+        ctx.scale(ratio, ratio);
+      }
+      paintChoppingHud(ctx, layout, buildChoppingHudModel(state));
+    } finally {
+      ctx.restore();
+    }
+  }
+
+  /**
+   * 浏览器预览用的 HUD 覆盖画布。
+   *
+   * 叠在 WebGL 画布之上、`pointer-events: none`——它只负责"画"，
+   * 命中测试仍然走 `handlePointerDown`（避免 2D 画布吃掉轨道相机的拖拽）。
+   * 没有容器或没有 DOM 时返回 null（微信路径由宿主传入 hudCanvas）。
+   */
+  private createBrowserHudOverlay(): HTMLCanvasElement | null {
+    const container = this.container;
+    if (container === null || typeof document === 'undefined') return null;
+    const overlay = document.createElement('canvas');
+    overlay.style.position = 'absolute';
+    overlay.style.left = '0';
+    overlay.style.top = '0';
+    overlay.style.pointerEvents = 'none';
+    overlay.style.zIndex = '10';
+    if (container.style.position === '' || container.style.position === 'static') {
+      container.style.position = 'relative';
+    }
+    container.appendChild(overlay);
+    return overlay;
   }
 
   public resize(width?: number, height?: number): void {
@@ -307,6 +480,23 @@ class ChoppingSceneImpl implements ChoppingScene {
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+
+    // HUD 覆盖层：浏览器自建的画布按设备像素比放大，保证文字不发虚。
+    if (this.hudOverlay !== null) {
+      const ratio = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+      this.hudOverlay.width = Math.max(1, Math.round(w * ratio));
+      this.hudOverlay.height = Math.max(1, Math.round(h * ratio));
+      this.hudOverlay.style.width = `${w}px`;
+      this.hudOverlay.style.height = `${h}px`;
+      this.hudViewportWidth = w;
+      this.hudViewportHeight = h;
+      this.hudPixelRatio = ratio;
+    } else if (this.hudCanvas !== null) {
+      // 宿主画布（微信）：画布自身的宽高就是布局视口。
+      this.hudViewportWidth = this.hudCanvas.width;
+      this.hudViewportHeight = this.hudCanvas.height;
+      this.hudPixelRatio = 1;
+    }
   }
 
   public requestReturnToCamp(): void {
@@ -346,7 +536,8 @@ class ChoppingSceneImpl implements ChoppingScene {
     this.disposed = true;
 
     this.renderer.domElement.removeEventListener('pointermove', this.handlePointerMove);
-    this.renderer.domElement.removeEventListener('pointerdown', this.handlePointerDown);
+    this.renderer.domElement.removeEventListener('pointerdown', this.onPointerDownEvent);
+    this.hudOverlay?.remove();
 
     this.hud?.dispose();
     this.controller.dispose();
