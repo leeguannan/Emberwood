@@ -27,12 +27,13 @@
  *   node scripts/build-wechat.mjs
  */
 
-import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { cp, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { runTypeScriptCompiler } from './lib/tsc-runner.mjs';
 
 /* -------------------------------------------------------------------------- */
 /* 路径                                                                        */
@@ -48,8 +49,6 @@ const ASSETS_SRC = path.join(ROOT, 'assets');
 /** 开放数据域子包目录：微信规定它与主域互相隔离，只能 require 自己目录下的文件。 */
 const OPEN_DATA_DIR = path.join(MINIGAME_DIR, 'openDataContext');
 const OPEN_DATA_LIB = path.join(OPEN_DATA_DIR, 'wechatlib');
-const TSC_BIN = path.join(ROOT, 'node_modules', '.bin', 'tsc');
-const TSC_JS = path.join(ROOT, 'node_modules', 'typescript', 'bin', 'tsc');
 const BUILD_TSCONFIG = path.join(MINIGAME_DIR, 'tsconfig.build.json');
 
 /** 纯净度自查要盯的禁用串。 */
@@ -117,22 +116,18 @@ async function compileTypeScript() {
   }
 
   const args = ['-p', BUILD_TSCONFIG];
-  let result;
-  if (existsSync(TSC_BIN)) {
-    result = spawnSync(TSC_BIN, args, { cwd: ROOT, stdio: 'inherit' });
-  } else if (existsSync(TSC_JS)) {
-    // .bin 缺失时的兜底：直接用 Node 跑 typescript 的 CLI。
-    result = spawnSync(process.execPath, [TSC_JS, ...args], { cwd: ROOT, stdio: 'inherit' });
-  } else {
-    fail('找不到 TypeScript 编译器（node_modules/.bin/tsc）。请先在仓库根安装依赖。');
-    return;
-  }
+  // tsc 的启动方式与 Web 构建共用同一套（scripts/lib/tsc-runner.mjs）：
+  // 优先 node_modules/.bin/tsc，启动器本身崩了就自动换 node + typescript/bin/tsc。
+  // 全程不依赖 pnpm / npm 等包管理器命令。
+  const result = runTypeScriptCompiler({ root: ROOT, args });
 
-  if (result.error) {
-    fail(`调用 tsc 失败：${result.error.message}`);
-  }
-  if (result.status !== 0) {
-    fail(`tsc 编译失败（退出码 ${result.status}）。产物未生成，请修正类型错误后重试。`);
+  if (!result.ok) {
+    if (result.stdout) process.stdout.write(result.stdout);
+    if (result.stderr) process.stderr.write(result.stderr);
+    fail(
+      `tsc 编译失败（退出码 ${String(result.status)}，启动方式：${result.launcher}）。` +
+        '产物未生成，请修正类型错误后重试。',
+    );
   }
   await writeDistPackageJson();
   log(`   tsc 编译通过 → ${path.relative(ROOT, DIST_DIR)}`);

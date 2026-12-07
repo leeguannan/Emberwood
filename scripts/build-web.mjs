@@ -17,12 +17,16 @@
  *   node scripts/build-web.mjs
  *
  * 说明：整个构建链只依赖 `tsc` + Node 内置模块，不引入任何新的 npm 依赖。
+ * tsc 一律走仓库本地的安装（node_modules/.bin/tsc，启动器崩了自动换
+ * node_modules/typescript/bin/tsc），不依赖 pnpm / npm 等包管理器命令，
+ * 因此在只装了 Node 的环境里也能构建。
  */
 
-import { spawnSync } from 'node:child_process';
 import { cp, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+
+import { runTypeScriptCompiler } from './lib/tsc-runner.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -53,28 +57,26 @@ export const PATH_REPLACEMENTS = [
  * 用 spawnSync 透传退出码：编译不过就直接非 0 退出，
  * 不允许产出「半成品」dist-web 骗过后续验收。
  *
+ * tsc 的启动方式由 `scripts/lib/tsc-runner.mjs` 统一处理：优先
+ * `node_modules/.bin/tsc`，启动器本身崩了就自动换
+ * `node + node_modules/typescript/bin/tsc` —— 全程不依赖 pnpm / npm 等包管理器命令，
+ * 因此在只装了 Node 的环境里也能构建。
+ *
  * @param {{ silent?: boolean }} [options] silent 时不打印 tsc 的标准输出（供 dev 模式使用）。
  * @returns {number} tsc 的退出码。
  */
 export function compileWeb(options = {}) {
-  const args = ['exec', 'tsc', '-p', 'tsconfig.web.json'];
-  const result = spawnSync('pnpm', args, {
-    cwd: ROOT,
-    stdio: options.silent === true ? 'pipe' : 'inherit',
-    encoding: 'utf8',
-  });
+  const args = ['-p', 'tsconfig.web.json'];
+  const result = runTypeScriptCompiler({ root: ROOT, args });
 
-  if (result.error !== undefined && result.error !== null) {
-    throw new Error(`调用 pnpm exec tsc 失败：${result.error.message}`);
-  }
-  if (result.status !== 0) {
-    if (options.silent === true && typeof result.stdout === 'string') {
-      process.stdout.write(result.stdout);
+  if (!result.ok) {
+    if (options.silent !== true) {
+      if (result.stdout) process.stdout.write(result.stdout);
+      if (result.stderr) process.stderr.write(result.stderr);
     }
-    if (options.silent === true && typeof result.stderr === 'string') {
-      process.stderr.write(result.stderr);
-    }
-    throw new Error(`tsc 编译失败（退出码 ${String(result.status)}）。`);
+    throw new Error(
+      `tsc 编译失败（退出码 ${String(result.status)}，启动方式：${result.launcher}）。`,
+    );
   }
   return result.status ?? 0;
 }
