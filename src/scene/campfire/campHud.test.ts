@@ -444,6 +444,188 @@ describe('computeCampHudLayout', () => {
 });
 
 /* -------------------------------------------------------------------------- */
+/* 窄屏底部按钮两行布局                                                          */
+/* -------------------------------------------------------------------------- */
+
+/** 窄屏两行布局的上排：主操作链路。 */
+const PRIMARY_ROW_ACTIONS: CampHudAction[] = [
+  'goChopping',
+  'addFuel',
+  'storeTimber',
+  'buildCabin',
+];
+
+/** 窄屏两行布局的下排：生活休闲。 */
+const LEISURE_ROW_ACTIONS: CampHudAction[] = ['brewTea', 'brewPotato', 'toggleZen', 'toggleDivert'];
+
+/** 把按钮按行分组（按 y 排序，上排在前）。 */
+function groupByRow(layout: CampHudLayout): CampHudButton[][] {
+  const rows = new Map<number, CampHudButton[]>();
+  for (const button of layout.buttons) {
+    const key = Math.round(button.rect.y);
+    const list = rows.get(key) ?? [];
+    list.push(button);
+    rows.set(key, list);
+  }
+  return [...rows.entries()].sort((a, b) => a[0] - b[0]).map(([, list]) => list);
+}
+
+describe('窄屏底部按钮两行布局（390x844）', () => {
+  const layout = computeCampHudLayout({ width: 390, height: 844 });
+
+  it('底部按钮分成两行、每行四颗', () => {
+    const rows = groupByRow(layout);
+    assert.equal(rows.length, 2, `应当是两行，实际 ${rows.length} 行`);
+    assert.equal(rows[0]?.length, 4, `上排应当四颗，实际 ${rows[0]?.length}`);
+    assert.equal(rows[1]?.length, 4, `下排应当四颗，实际 ${rows[1]?.length}`);
+    assert.equal(layout.buttons.length, 8, '按钮总数仍是八颗');
+  });
+
+  it('上排是主操作、下排是生活休闲', () => {
+    const rows = groupByRow(layout);
+    assert.deepEqual(
+      rows[0]?.map((button) => button.action),
+      PRIMARY_ROW_ACTIONS,
+    );
+    assert.deepEqual(
+      rows[1]?.map((button) => button.action),
+      LEISURE_ROW_ACTIONS,
+    );
+    // 数组顺序仍等于规格顺序（命中测试与模型合并都依赖它）。
+    assert.deepEqual(layout.buttons.map((button) => button.action), [...CAMP_HUD_BUTTON_ACTIONS]);
+  });
+
+  it('同行按钮水平不重叠，两行之间也不重叠', () => {
+    for (const row of groupByRow(layout)) {
+      for (let i = 1; i < row.length; i += 1) {
+        const previous = row[i - 1]!;
+        const current = row[i]!;
+        assert.ok(
+          current.rect.x >= previous.rect.x + previous.rect.width - 1e-9,
+          `同行按钮重叠：${previous.action} 与 ${current.action}`,
+        );
+      }
+    }
+    for (let i = 0; i < layout.buttons.length; i += 1) {
+      for (let j = i + 1; j < layout.buttons.length; j += 1) {
+        const a = layout.buttons[i]!;
+        const b = layout.buttons[j]!;
+        assert.ok(!overlaps(a.rect, b.rect), `${a.action} 与 ${b.action} 重叠`);
+      }
+    }
+  });
+
+  it('两行整体在视口内：顶边不过界、底边留出安全区', () => {
+    const rows = groupByRow(layout);
+    const top = rows[0]![0]!;
+    const bottom = rows[1]![rows[1]!.length - 1]!;
+    assert.ok(top.rect.y >= 0, '上排不应越过上边界');
+    assert.ok(
+      bottom.rect.y + bottom.rect.height <= 844,
+      '下排不应越过下边界',
+    );
+    const bottomMargin = 844 - (bottom.rect.y + bottom.rect.height);
+    assert.ok(bottomMargin > 0 && bottomMargin <= 20, `底部留白 ${bottomMargin} 不合理`);
+    // 上排也要在视口内
+    for (const button of layout.buttons) {
+      assert.ok(button.rect.x >= 0, `${button.action} 越过左边界`);
+      assert.ok(button.rect.x + button.rect.width <= 390, `${button.action} 越过右边界`);
+      assert.ok(button.rect.y + button.rect.height <= 844, `${button.action} 越过下边界`);
+    }
+  });
+
+  it('行间距合理：上排与下排之间留出清晰间隙', () => {
+    const rows = groupByRow(layout);
+    const top = rows[0]![0]!;
+    const bottom = rows[1]![0]!;
+    const gap = bottom.rect.y - (top.rect.y + top.rect.height);
+    assert.ok(gap > 0, '两行之间必须有间隙');
+    assert.ok(gap <= 16, `行间距 ${gap} 过大，底部会挤掉太多安全区`);
+  });
+
+  it('每行都排满内容列（左缘与右缘对齐）', () => {
+    const contentWidth = Math.min(390, 430);
+    const scale = Math.min(Math.max(1, 390), 430) / 430;
+    const pad = 12 * scale;
+    for (const row of groupByRow(layout)) {
+      const first = row[0]!;
+      const last = row[row.length - 1]!;
+      assert.ok(Math.abs(first.rect.x - pad) < 0.5, '每行左缘应对齐内容列内边距');
+      assert.ok(
+        Math.abs(last.rect.x + last.rect.width - (contentWidth - pad)) < 0.5,
+        `每行右缘应排满内容列，实际 ${last.rect.x + last.rect.width}`,
+      );
+    }
+  });
+
+  it('触控热区比单行明显变大', () => {
+    const wide = computeCampHudLayout({ width: 1440, height: 810 });
+    const smallest = (buttons: readonly CampHudButton[]): number =>
+      Math.min(...buttons.map((button) => button.rect.width * button.rect.height));
+    assert.ok(
+      smallest(layout.buttons) > smallest(wide.buttons) * 1.7,
+      `窄屏热区 ${smallest(layout.buttons)} 应远大于宽屏 ${smallest(wide.buttons)}`,
+    );
+    for (const button of layout.buttons) {
+      assert.ok(button.rect.width >= 60, `${button.action} 宽度 ${button.rect.width} 仍偏小`);
+      assert.ok(button.rect.height >= 36, `${button.action} 高度 ${button.rect.height} 仍偏小`);
+    }
+  });
+
+  it('两行布局下每颗按钮都能被点中', () => {
+    for (const button of layout.buttons) {
+      const point = centerOf(button.rect);
+      assert.equal(
+        hitCampHudAction(layout, point.x, point.y),
+        button.action,
+        `${button.action} 点不中`,
+      );
+    }
+  });
+
+  it('煮茶提示落在整块按钮区的正上方（不会浮进按钮行中间）', () => {
+    const ctx = new FakeCanvas2D();
+    paintCampHud(ctx, layout, makeModel({ brewHint: '茶还差 12 秒' }));
+    const hint = ctx.texts.find((entry) => entry.text.includes('茶还差'));
+    assert.ok(hint !== undefined, '应当画出煮茶提示');
+    const rows = groupByRow(layout);
+    const blockTop = rows[0]![0]!.rect.y;
+    const bottomRowTop = rows[1]![0]!.rect.y;
+    assert.ok(hint!.y < blockTop, `提示 ${hint!.y} 落在按钮区里了`);
+    assert.ok(hint!.y < bottomRowTop, `提示 ${hint!.y} 落在两行之间了`);
+  });
+});
+
+describe('宽屏底部按钮仍是单行（回归保护）', () => {
+  it('1440x810 仍是单行八颗，顺序不变', () => {
+    const layout = computeCampHudLayout({ width: 1440, height: 810 });
+    assert.equal(groupByRow(layout).length, 1, '宽屏应当仍是一行');
+    assert.equal(layout.buttons.length, 8);
+    assert.deepEqual(layout.buttons.map((button) => button.action), [...CAMP_HUD_BUTTON_ACTIONS]);
+  });
+
+  it('横屏 844x390 仍是单行八颗', () => {
+    const layout = computeCampHudLayout({ width: 844, height: 390 });
+    assert.equal(groupByRow(layout).length, 1, '横屏应当仍是一行');
+    assert.equal(layout.buttons.length, 8);
+  });
+
+  it('宽屏单行的几何与改动前一致（内容列居中、右缘排满）', () => {
+    const layout = computeCampHudLayout({ width: 1440, height: 810 });
+    const first = layout.buttons[0]!;
+    const last = layout.buttons[layout.buttons.length - 1]!;
+    assert.ok(first.rect.width > layout.buttons[1]!.rect.width * 1.5, '主入口仍占两格');
+    // 内容列在宽屏下居中（430 宽），右缘 = 内容列左缘 + 430 - 内边距 12。
+    const contentLeft = (1440 - 430) / 2;
+    assert.ok(
+      Math.abs(last.rect.x + last.rect.width - (contentLeft + 430 - 12)) < 0.5,
+      `单行仍排满内容列，实际右缘 ${last.rect.x + last.rect.width}`,
+    );
+    assert.ok(Math.abs(first.rect.x - (contentLeft + 12)) < 0.5, '单行左缘仍对齐内容列内边距');
+  });
+});
+
+/* -------------------------------------------------------------------------- */
 /* 命中测试                                                                    */
 /* -------------------------------------------------------------------------- */
 

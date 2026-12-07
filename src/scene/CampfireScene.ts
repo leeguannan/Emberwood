@@ -30,6 +30,7 @@ import {
 } from '../game/camp/campState.ts';
 import type { BrewKind, CampState } from '../game/camp/types.ts';
 import { CAMPFIRE, CAMPFIRE_CAMERA, CAMPFIRE_LIGHTING } from './config.ts';
+import { resolveCampfireCameraFraming } from './cameraFraming.ts';
 import { auditCampfire, computeCampfireExpectations, type CampfireObservations } from './campfire/audit.ts';
 import { createCabinStructure, type CabinStructure } from './campfire/cabin.ts';
 import { createCampPile, type CampPile } from './campfire/campPile.ts';
@@ -127,12 +128,27 @@ class CampfireSceneImpl implements CampfireScene {
   private readonly hudSafeTop: number;
   /** 浏览器环境的 pointerdown 监听（dispose 时要摘掉）。 */
   private onPointerDown: ((event: Event) => void) | null = null;
+  /** 用户手动操作轨道相机（拖拽 / 滚轮 / 触摸）时触发。 */
+  private readonly handleCameraUserInput = (): void => {
+    if (this.applyingCameraFraming) return;
+    this.userMovedCamera = true;
+  };
   /** 上一次同步到视觉模块的木屋阶段。 */
   private lastCabinStage = -1;
   /** 上一次同步到视觉模块的备柴数。 */
   private lastStoredWood = -1;
   /** 上一次同步到视觉模块的雪狐在场状态。 */
   private lastFoxPresent = false;
+  /**
+   * 用户是否已经手动操作过轨道相机。
+   *
+   * 一旦为 true，之后的 resize **不再回写**相机的 position / target / fov——
+   * 否则用户刚摆好的构图会在每次视口变化（旋转设备、WeChat 的 onWindowResize、
+   * 键盘弹出收起）时被拉回程序化机位。
+   */
+  private userMovedCamera = false;
+  /** 程序化改相机时的护栏：避免自身的 update 被当成用户操作。 */
+  private applyingCameraFraming = false;
   private elapsed = 0;
   private disposed = false;
 
@@ -209,6 +225,9 @@ class CampfireSceneImpl implements CampfireScene {
     this.controls.minDistance = CAMPFIRE_CAMERA.minDistance;
     this.controls.maxDistance = CAMPFIRE_CAMERA.maxDistance;
     this.controls.update();
+    // `start` 只在真实的指针 / 滚轮 / 触摸输入时触发（OrbitControls 内部派发），
+    // 程序化 `update()` 不会触发——用它区分「用户自己转了相机」与「我们改机位」。
+    this.controls.addEventListener('start', this.handleCameraUserInput);
 
     /* --- 月光 + 半球补光 ------------------------------------------------- */
     this.moon = new THREE.DirectionalLight(
@@ -577,6 +596,9 @@ class CampfireSceneImpl implements CampfireScene {
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    // 竖屏取景：按新宽高比重算 fov / position / controls.target。
+    // 用户手动 orbit 过之后这里会跳过（见 applyCameraFraming 的取舍说明）。
+    this.applyCameraFraming(w, h);
     // 火星是屏幕空间点精灵：视口高度变化后必须重算像素缩放，否则会糊成一片。
     this.embers.setPixelScale(this.computePixelScale());
 
@@ -596,6 +618,38 @@ class CampfireSceneImpl implements CampfireScene {
       this.hudViewportWidth = this.hudCanvas.width;
       this.hudViewportHeight = this.hudCanvas.height;
       this.hudPixelRatio = 1;
+    }
+  }
+
+  /**
+   * 按当前视口宽高比重算相机取景（竖屏自适应）。
+   *
+   * 取景来源：`resolveCampfireCameraFraming(aspect)`——
+   * - 横屏（16:9）沿用 `CAMPFIRE_CAMERA` 的基准机位，与改动前**逐字段一致**；
+   * - 窄画幅（手机竖屏）按 `CAMPFIRE_CAMERA.portrait` 拉远、偏移方位角、
+   *   抬焦点、放宽视场，让火塘 / 备柴垛 / 篝火木屋 / 右侧吊壶同时入画。
+   *
+   * 取舍说明（用户 orbit 与 resize 的冲突）：
+   * 设备旋转、WeChat 的 onWindowResize、键盘弹收起都会触发 resize。
+   * 若这里无条件回写机位，用户刚手动摆好的构图会被**反复拉回**程序化机位，
+   * 且看不出是为什么。所以：**用户一旦手动 orbit 过（OrbitControls 的 `start`
+   * 事件 = 真实指针 / 滚轮 / 触摸输入），之后的 resize 只更新 `camera.aspect`
+   * 与投影矩阵，不再动 position / target / fov**——宁可让取景不是竖屏最优，
+   * 也不夺走用户对构图的控制权。aspect 更新是渲染正确性的硬要求，且只影响
+   * 投影比例、不裁切内容，与「不夺走控制权」不冲突。
+   */
+  private applyCameraFraming(width: number, height: number): void {
+    if (this.userMovedCamera) return;
+    const framing = resolveCampfireCameraFraming(width / height);
+    this.applyingCameraFraming = true;
+    try {
+      this.camera.fov = framing.fov;
+      this.camera.position.set(framing.position.x, framing.position.y, framing.position.z);
+      this.controls.target.set(framing.target.x, framing.target.y, framing.target.z);
+      this.camera.updateProjectionMatrix();
+      this.controls.update();
+    } finally {
+      this.applyingCameraFraming = false;
     }
   }
 
@@ -706,6 +760,7 @@ class CampfireSceneImpl implements CampfireScene {
       this.hudOverlay.remove();
     }
 
+    this.controls.removeEventListener('start', this.handleCameraUserInput);
     this.controls.dispose();
     this.cabin.dispose();
     this.hearth.dispose();

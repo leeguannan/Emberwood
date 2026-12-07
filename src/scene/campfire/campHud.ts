@@ -263,6 +263,32 @@ const BUTTON_FONT = 11;
 const MIN_BUTTON_FONT = 9;
 
 /**
+ * 触发**两行底部按钮**的视口宽度上限（CSS px）。
+ *
+ * 内容列的宽度上限是 430px：视口比它还窄（或与它相当）时，八颗按钮挤在一行里
+ * 每颗只剩 ~36px 宽，手指根本点不准（这正是 390×844 竖屏下被复审打回的问题）。
+ * 这时把底部按钮排成两行，热区面积约翻倍。
+ * 视口宽于此值（横屏手机 / 平板 / 桌面）时，内容列居中显示、四周留白，
+ * 单行排布本来就是既有设计，保持不变。
+ */
+const NARROW_BUTTON_ROW_MAX_WIDTH = 480;
+
+/** 两行布局时单颗按钮的高度（基准 px）：比单行的 40 略高，热区更舒服。 */
+const TWO_ROW_BUTTON_HEIGHT = 44;
+
+/** 两行布局时上排与下排之间的纵向间距（基准 px）。 */
+const TWO_ROW_BUTTON_ROW_GAP = 8;
+
+/**
+ * 「去劈柴」主入口占用的格数（基准）。
+ *
+ * 主入口独占两格：八颗按钮等分时，最宽的「存入建材」只剩 40px，
+ * 四个字只能拆成两行读；主入口宽一点，进出意图才一眼可辨。
+ * 单行与两行布局共用这条规则。
+ */
+const PRIMARY_BUTTON_UNITS = 2;
+
+/**
  * 社交入口按钮宽度（基准 px）。
  *
  * 社交行在**视口左上角**，与右上角火势面板同一水平带，
@@ -318,18 +344,42 @@ export const CAMP_HUD_BUTTON_ACTIONS: readonly CampHudAction[] = [
   'toggleDivert',
 ];
 
-/** 各动作的默认文案（模型会用更具体的文案覆盖，例如「添柴 +32s」）。 */
+/**
+ * 各动作的默认文案（模型会用更具体的文案覆盖，例如「添柴 +32s」）。
+ *
+ * 这里给的是「模型没说话时的兜底」：窄屏两行布局下按钮更宽，
+ * 兜底文案就写得更具体一点（添柴 +32s / 分流），
+ * 上层模型仍然可以用更贴切的措辞覆盖掉（见 `mergeCampHudButtons`）。
+ */
 const DEFAULT_BUTTON_LABELS: Record<CampHudAction, string> = {
   goChopping: '去劈柴',
-  addFuel: '添柴',
+  addFuel: '添柴+32s',
   storeTimber: '存入建材',
   buildCabin: '建造',
   brewTea: '煮茶',
   brewPotato: '烤红薯',
   toggleZen: '禅意',
   petFox: '轻抚雪狐',
-  toggleDivert: '→柴垛',
+  toggleDivert: '分流',
   returnToCamp: '带着木柴回篝火',
+};
+
+/**
+ * 窄屏两行布局的**行归属**：0 = 上排（主操作），1 = 下排（生活休闲）。
+ *
+ * 上排是营地的产出链路：去劈柴 → 添柴 → 存入建材 → 建造；
+ * 下排是营地的生活面：煮茶 → 烤红薯 → 禅意 → 分流。
+ * 没有登记在这里的新动作一律落到下排，绝不会凭空消失。
+ */
+const CAMP_HUD_BUTTON_ROW_INDEX: Partial<Record<CampHudAction, number>> = {
+  goChopping: 0,
+  addFuel: 0,
+  storeTimber: 0,
+  buildCabin: 0,
+  brewTea: 1,
+  brewPotato: 1,
+  toggleZen: 1,
+  toggleDivert: 1,
 };
 
 /**
@@ -358,7 +408,9 @@ const DEFAULT_SOCIAL_LABELS: Record<CampSocialAction, string> = {
  * 槽位分工：
  * - 右上角：火势面板（倒计时 + 火势条 + 小字），面板下方是状态行；
  * - 左上角：社交入口行（好友榜 / 分享 / 看视频），可缺省；
- * - 底部：一整行等分槽位，从左到右对应 `CAMP_HUD_BUTTON_ACTIONS`。
+ * - 底部：按钮区，从左到右对应 `CAMP_HUD_BUTTON_ACTIONS`。
+ *   视口够宽时是一整行等分槽位；视口窄到 `NARROW_BUTTON_ROW_MAX_WIDTH` 以下时
+ *   自动排成两行（上排主操作、下排生活休闲），每行各自铺满内容列。
  *
  * `social` 是可选的第二个参数：缺省或为 null 时**不画任何社交入口**
  * （`socialButtons` 为空数组），既有单参调用方的行为完全不变。
@@ -413,36 +465,88 @@ export function computeCampHudLayout(
   };
 
   // --- 底部按钮行 ------------------------------------------------------
-  const rowHeight = BUTTON_HEIGHT * scale;
-  const rowTop = viewportHeight - BUTTON_BOTTOM_MARGIN * scale - rowHeight;
+  // 窄屏（视口宽度 ≤ NARROW_BUTTON_ROW_MAX_WIDTH）时排成两行：
+  // 上排主操作、下排生活休闲，**每行各自铺满内容列**；
+  // 宽屏/横屏保持既有的单行等分槽位（回归保护，行为一字不变）。
+  const twoRows = viewportWidth <= NARROW_BUTTON_ROW_MAX_WIDTH;
+  const rowHeight = (twoRows ? TWO_ROW_BUTTON_HEIGHT : BUTTON_HEIGHT) * scale;
   const gap = BUTTON_GAP * scale;
   const usable = contentWidth - pad * 2;
-  const count = CAMP_HUD_BUTTON_ACTIONS.length;
-  // 「去劈柴」是营地页的主入口，给它**两格宽**：
-  // 八颗按钮挤在 375px 宽的行里，若一律等分，最宽的「存入建材」只剩 40px，
-  // 四个字只能拆成两行读。主入口独占两格，进出意图才一眼可辨。
-  const primaryUnits = 2;
-  const totalUnits = count + (primaryUnits - 1);
-  // 间隙数 = count：槽位之间 count-1 个，主入口内部的 1 个也算进来。
-  const unitWidth = Math.max(1, (usable - gap * count) / totalUnits);
   const buttons: CampHudButton[] = [];
-  let cursorX = contentLeft + pad;
-  for (const [index, action] of CAMP_HUD_BUTTON_ACTIONS.entries()) {
-    const units = index === 0 ? primaryUnits : 1;
-    const width = unitWidth * units + gap * (units - 1);
-    buttons.push({
-      action,
-      rect: {
-        x: cursorX,
-        y: rowTop,
-        width,
-        height: rowHeight,
-      },
-      label: DEFAULT_BUTTON_LABELS[action] ?? action,
-      enabled: true,
-      accent: action === 'goChopping' || action === 'addFuel' ? 'warm' : 'calm',
-    });
-    cursorX += width + gap;
+
+  if (twoRows) {
+    // 先按行归组（顺序仍取自 CAMP_HUD_BUTTON_ACTIONS，保证数组顺序 = 规格顺序）。
+    const rowActions: CampHudAction[][] = [[], []];
+    for (const action of CAMP_HUD_BUTTON_ACTIONS) {
+      rowActions[CAMP_HUD_BUTTON_ROW_INDEX[action] ?? 1].push(action);
+    }
+    // 每行各自铺满内容列：行内按「格」等分，「去劈柴」占两格。
+    // 间隙数 = totalUnits - 1：格与格之间的间隙 + 主入口多出来的那一格。
+    const rowUnitWidth: number[] = [];
+    for (const actions of rowActions) {
+      const totalUnits = actions.reduce(
+        (sum, action) => sum + (action === 'goChopping' ? PRIMARY_BUTTON_UNITS : 1),
+        0,
+      );
+      const rowGaps = Math.max(0, totalUnits - 1);
+      rowUnitWidth.push(Math.max(1, (usable - gap * rowGaps) / totalUnits));
+    }
+    // 下排贴底，上排在它上面一行（中间留 TWO_ROW_BUTTON_ROW_GAP）。
+    const bottomRowTop = viewportHeight - BUTTON_BOTTOM_MARGIN * scale - rowHeight;
+    const rowTop = [
+      bottomRowTop - TWO_ROW_BUTTON_ROW_GAP * scale - rowHeight,
+      bottomRowTop,
+    ];
+    const cursorX = [contentLeft + pad, contentLeft + pad];
+    for (const action of CAMP_HUD_BUTTON_ACTIONS) {
+      const row = CAMP_HUD_BUTTON_ROW_INDEX[action] ?? 1;
+      const units = action === 'goChopping' ? PRIMARY_BUTTON_UNITS : 1;
+      const width = rowUnitWidth[row] * units + gap * (units - 1);
+      buttons.push({
+        action,
+        rect: {
+          x: cursorX[row],
+          y: rowTop[row],
+          width,
+          height: rowHeight,
+        },
+        label: DEFAULT_BUTTON_LABELS[action] ?? action,
+        enabled: true,
+        accent: action === 'goChopping' || action === 'addFuel' ? 'warm' : 'calm',
+      });
+      cursorX[row] += width + gap;
+    }
+  } else {
+    const rowTop = viewportHeight - BUTTON_BOTTOM_MARGIN * scale - rowHeight;
+    const count = CAMP_HUD_BUTTON_ACTIONS.length;
+    // 间隙数 = count：槽位之间 count-1 个，主入口内部的 1 个也算进来。
+    const totalUnits = count + (PRIMARY_BUTTON_UNITS - 1);
+    const unitWidth = Math.max(1, (usable - gap * count) / totalUnits);
+    let cursorX = contentLeft + pad;
+    for (const [index, action] of CAMP_HUD_BUTTON_ACTIONS.entries()) {
+      const units = index === 0 ? PRIMARY_BUTTON_UNITS : 1;
+      const width = unitWidth * units + gap * (units - 1);
+      buttons.push({
+        action,
+        rect: {
+          x: cursorX,
+          y: rowTop,
+          width,
+          height: rowHeight,
+        },
+        label: DEFAULT_BUTTON_LABELS[action] ?? action,
+        enabled: true,
+        accent: action === 'goChopping' || action === 'addFuel' ? 'warm' : 'calm',
+      });
+      cursorX += width + gap;
+    }
+  }
+
+  // 整块按钮区的上沿（两行布局时 = 上排顶边，单行时 = 那一行的顶边）。
+  // 社交行的下界与煮茶提示都挂在它上面：两行布局下也不会压进按钮行中间。
+  let buttonBlockTop = viewportHeight;
+  for (const button of buttons) {
+    buttonBlockTop = Math.min(buttonBlockTop, button.rect.y);
   }
 
   // --- 左上角社交入口行 --------------------------------------------------
@@ -457,7 +561,7 @@ export function computeCampHudLayout(
     originX: socialOriginX,
     originY: socialOriginY,
     availWidth: socialAvailWidth,
-    maxBottom: rowTop - SOCIAL_ROW_CLEARANCE * scale,
+    maxBottom: buttonBlockTop - SOCIAL_ROW_CLEARANCE * scale,
   });
 
   return {
@@ -969,12 +1073,21 @@ function paintBrewHint(
   if (model.brewHint.length === 0) {
     return;
   }
-  const rowTop = layout.buttons[0]?.rect.y ?? layout.viewportHeight - 70;
+  // 提示挂在**整块底部按钮区的上沿**：
+  // 窄屏两行布局时，上沿 = 最上面一行的顶边，提示文字落在两行按钮的正上方，
+  // 不会浮进按钮行中间（早先取 buttons[0].rect.y，在两行布局下只是上排第一颗）。
+  let buttonBlockTop = Number.POSITIVE_INFINITY;
+  for (const button of layout.buttons) {
+    buttonBlockTop = Math.min(buttonBlockTop, button.rect.y);
+  }
+  if (!Number.isFinite(buttonBlockTop)) {
+    buttonBlockTop = layout.viewportHeight - 70;
+  }
   ctx.font = fontOf(Math.max(9, Math.round(10 * scale)));
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillStyle = CAMP_HUD_COLORS.quiet;
-  ctx.fillText(model.brewHint, layout.viewportWidth / 2, rowTop - 12 * scale, layout.viewportWidth);
+  ctx.fillText(model.brewHint, layout.viewportWidth / 2, buttonBlockTop - 12 * scale, layout.viewportWidth);
 }
 
 /** 底部按钮行。 */

@@ -10,10 +10,12 @@
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import type * as THREE from 'three';
+import * as THREE from 'three';
 
 import { createCampfireScene } from './CampfireScene.ts';
 import { computeCampHudLayout } from './campfire/campHud.ts';
+import { CAMPFIRE_CAMERA } from './config.ts';
+import { isWithinFraming, resolveCampfireCameraFraming } from './cameraFraming.ts';
 import type { CampHudCanvas, CampHudCanvas2D, CampSocialAction, CampSocialHudState } from './types.ts';
 
 /* -------------------------------------------------------------------------- */
@@ -125,6 +127,118 @@ function makeSocialState(): CampSocialHudState {
     ad: { action: 'watchAd', label: '看视频领松脂', enabled: true, accent: 'warm' },
   };
 }
+
+/* -------------------------------------------------------------------------- */
+/* 竖屏取景                                                                      */
+/* -------------------------------------------------------------------------- */
+
+/** 营地关键物件的锚点（世界坐标）：数值来自真实几何的包围盒实测。 */
+const CAMP_ANCHORS: { readonly name: string; readonly point: { x: number; y: number; z: number } }[] =
+  [
+    { name: '火塘', point: { x: 0, y: 0.3, z: 0 } },
+    { name: '备柴垛', point: { x: -2.62, y: 0.58, z: -2.18 } },
+    { name: '篝火木屋', point: { x: -3.074, y: 1.2, z: -4.293 } },
+    { name: '右侧吊壶', point: { x: 1.4993, y: 1.0763, z: -0.8094 } },
+  ];
+
+/** 横屏视口（16:9）。 */
+const LANDSCAPE_WIDTH = 1440;
+const LANDSCAPE_HEIGHT = 810;
+
+describe('CampfireScene 竖屏取景', () => {
+  it('390×844：相机切到竖屏取景，四组关键物件全部入画', () => {
+    const scene = createCampfireScene({
+      renderer: createFakeRenderer(VIEWPORT_WIDTH, VIEWPORT_HEIGHT),
+      enableHud: false,
+    });
+
+    try {
+      scene.resize(VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+      const framing = resolveCampfireCameraFraming(VIEWPORT_WIDTH / VIEWPORT_HEIGHT);
+
+      assert.equal(scene.camera.fov, framing.fov, '视场角应切到竖屏值');
+      assert.ok(
+        Math.abs(scene.camera.position.x - framing.position.x) < 1e-6 &&
+          Math.abs(scene.camera.position.y - framing.position.y) < 1e-6 &&
+          Math.abs(scene.camera.position.z - framing.position.z) < 1e-6,
+        '相机位置应与竖屏取景一致',
+      );
+
+      // 相机朝向 = 注视点（说明 controls.target 也已同步）。
+      const forward = new THREE.Vector3();
+      scene.camera.getWorldDirection(forward);
+      const expected = new THREE.Vector3(
+        framing.target.x - framing.position.x,
+        framing.target.y - framing.position.y,
+        framing.target.z - framing.position.z,
+      ).normalize();
+      assert.ok(forward.distanceTo(expected) < 1e-6, '相机应当朝向竖屏取景的注视点');
+
+      for (const anchor of CAMP_ANCHORS) {
+        assert.equal(
+          isWithinFraming(framing, VIEWPORT_WIDTH / VIEWPORT_HEIGHT, anchor.point),
+          true,
+          `${anchor.name} 在 390×844 竖屏下应当入画`,
+        );
+      }
+    } finally {
+      scene.dispose();
+    }
+  });
+
+  it('横屏 16:9：相机保持基准机位（回归保护）', () => {
+    const scene = createCampfireScene({
+      renderer: createFakeRenderer(LANDSCAPE_WIDTH, LANDSCAPE_HEIGHT),
+      enableHud: false,
+    });
+
+    try {
+      scene.resize(LANDSCAPE_WIDTH, LANDSCAPE_HEIGHT);
+      assert.equal(scene.camera.fov, CAMPFIRE_CAMERA.fov, '横屏视场角应保持原值');
+      assert.ok(
+        Math.abs(scene.camera.position.x - CAMPFIRE_CAMERA.position.x) < 1e-6 &&
+          Math.abs(scene.camera.position.y - CAMPFIRE_CAMERA.position.y) < 1e-6 &&
+          Math.abs(scene.camera.position.z - CAMPFIRE_CAMERA.position.z) < 1e-6,
+        '横屏相机位置应与原值一致',
+      );
+    } finally {
+      scene.dispose();
+    }
+  });
+
+  it('用户手动 orbit 之后，resize 不再把机位拉回程序化取景', () => {
+    const scene = createCampfireScene({
+      renderer: createFakeRenderer(VIEWPORT_WIDTH, VIEWPORT_HEIGHT),
+      enableHud: false,
+    });
+
+    try {
+      scene.resize(VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+      const framing = resolveCampfireCameraFraming(VIEWPORT_WIDTH / VIEWPORT_HEIGHT);
+
+      // 模拟一次真实拖拽：OrbitControls 的 'start' 事件只在指针 / 滚轮输入时派发。
+      const controls = (
+        scene as unknown as { controls: { dispatchEvent(event: { type: string }): void } }
+      ).controls;
+      controls.dispatchEvent({ type: 'start' });
+
+      // 用户自己挪动了机位。
+      scene.camera.position.set(1, 3, 5);
+
+      // 视口变成横屏：不该再被拉回。
+      scene.resize(LANDSCAPE_WIDTH, LANDSCAPE_HEIGHT);
+      assert.ok(
+        Math.abs(scene.camera.position.x - 1) < 1e-6 &&
+          Math.abs(scene.camera.position.y - 3) < 1e-6 &&
+          Math.abs(scene.camera.position.z - 5) < 1e-6,
+        '用户摆好的机位不应被 resize 拉回',
+      );
+      assert.equal(scene.camera.fov, framing.fov, '用户 orbit 后不应再改写视场角');
+    } finally {
+      scene.dispose();
+    }
+  });
+});
 
 /* -------------------------------------------------------------------------- */
 /* 用例                                                                          */
