@@ -29,6 +29,74 @@ function countByName(root: Object3D, prefix: string): number {
   return total;
 }
 
+/* -------------------------------------------------------------------------- */
+/* 正面墙原木层的几何探针                                                       */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 取正面墙（wallIndex = 0）某一层原木沿墙延展方向（Z 轴）的覆盖区间。
+ *
+ * 命名约定：`cabin-cabin-wall-${wallIndex}-${course}-${segmentIndex}-${pieceIndex}`。
+ * 正面墙沿 Z 轴铺（plan.axis === 'z'），所以原木的长度落在 `scale.y` 上，
+ * 中心在 `position.z`；区间两端各留了 LOG_JOINT_GAP 的原木接缝。
+ */
+function frontWallCourseSpans(
+  house: Object3D,
+  course: number,
+): { readonly u0: number; readonly u1: number }[] {
+  const spans: { u0: number; u1: number }[] = [];
+  house.traverse((node) => {
+    const parts = node.name.split('-');
+    // cabin-cabin-wall-0-1-0-2 → 7 段
+    if (parts.length !== 7) return;
+    if (parts[0] !== 'cabin' || parts[1] !== 'cabin' || parts[2] !== 'wall') return;
+    if (Number(parts[3]) !== 0 || Number(parts[4]) !== course) return;
+    const mesh = node as Mesh;
+    const half = mesh.scale.y * 0.5;
+    spans.push({ u0: mesh.position.z - half, u1: mesh.position.z + half });
+  });
+  return spans;
+}
+
+/** 若干区间在 [u0, u1] 内的并集长度。 */
+function coveredLength(
+  spans: readonly { readonly u0: number; readonly u1: number }[],
+  u0: number,
+  u1: number,
+): number {
+  const sorted = [...spans].sort((a, b) => a.u0 - b.u0);
+  let total = 0;
+  let cursor = u0;
+  for (const span of sorted) {
+    if (span.u1 <= cursor) continue;
+    if (span.u0 >= u1) break;
+    const start = Math.max(span.u0, cursor);
+    const end = Math.min(span.u1, u1);
+    if (end > start) total += end - start;
+    cursor = Math.max(cursor, end);
+  }
+  return total;
+}
+
+/** 正面墙某层原木在 [u0, u1] 区间内是否还有实体。 */
+function hasLogIn(house: Object3D, course: number, u0: number, u1: number): boolean {
+  return coveredLength(frontWallCourseSpans(house, course), u0, u1) > 0;
+}
+
+/**
+ * 正面墙在 [u0, u1] 区间内**第一个被洞口切空**的原木层。
+ *
+ * 洞口是「整层切掉」的，所以第一个被切空的层就是洞口所在层，
+ * 洞口的竖直下沿正好落在这一层的下沿上（上一层原木的上沿）。
+ * 找不到被切空的层时返回 -1。
+ */
+function firstCutCourse(house: Object3D, courseCount: number, u0: number, u1: number): number {
+  for (let course = 0; course < courseCount; course += 1) {
+    if (!hasLogIn(house, course, u0, u1)) return course;
+  }
+  return -1;
+}
+
 describe('createCabinStructure：木屋三阶的显隐与阶段', () => {
   it('根节点与三阶子组使用约定名称', () => {
     const cabin = createCabinStructure();
@@ -417,6 +485,152 @@ describe('createCabinStructure：三阶的几何与材质', () => {
         `窗 ${side} 应当大面积露出玻璃，实际玻璃占比 ${glassHits}/${total}`,
       );
     }
+    cabin.dispose();
+  });
+});
+
+describe('createCabinStructure：窗洞不侵入窗台以下的原木层', () => {
+  /** 取一扇窗的玻璃，并给出它的水平投影与窗台（玻璃下沿）。 */
+  function windowProbe(
+    house: Object3D,
+    side: 'left' | 'right',
+  ): {
+    readonly u0: number;
+    readonly u1: number;
+    readonly sill: number;
+    readonly width: number;
+  } {
+    const glass = house.getObjectByName(`cabin-cabin-window-${side}`);
+    assert.ok(glass instanceof Mesh, `缺少玻璃 ${side}`);
+    const parameters = (glass.geometry as BoxGeometry).parameters;
+    const width = parameters.depth;
+    const height = parameters.height;
+    return {
+      u0: glass.position.z - width * 0.5,
+      u1: glass.position.z + width * 0.5,
+      // 窗台 = 玻璃下沿。
+      sill: glass.position.y - height * 0.5,
+      width,
+    };
+  }
+
+  it('阶段 3：正面墙窗台以下那一层原木完整保留（不再被窗洞切空）', () => {
+    const cabin = createCabinStructure({ initialStage: 3 });
+    const house = stageGroup(cabin.group, STAGE_NAMES.cabin);
+    const cfg = CAMP_STRUCTURE.cabin;
+    const courseSpacing = cfg.wallHeight / cfg.courseCount;
+    // 窗台所在的那一层（course 1，区间 [0.25, 0.5]）正是被切空的受害者。
+    const sillCourse = 1;
+
+    for (const side of ['left', 'right'] as const) {
+      const probe = windowProbe(house, side);
+      const spans = frontWallCourseSpans(house, sillCourse);
+      const overlapping = spans.filter((span) => span.u1 > probe.u0 && span.u0 < probe.u1);
+      assert.ok(
+        overlapping.length >= 1,
+        `窗 ${side} 下方的 course ${sillCourse} 层里一截原木都没有`,
+      );
+      const covered = coveredLength(spans, probe.u0, probe.u1);
+      const ratio = covered / (probe.u1 - probe.u0);
+      assert.ok(
+        ratio >= 0.95,
+        `窗 ${side} 下方的 course ${sillCourse} 层只覆盖了 ${covered.toFixed(4)}/${(probe.u1 - probe.u0).toFixed(4)}，窗台下方仍是破口`,
+      );
+      // 覆盖到的必须是实打实的原木段，不是 0.03 长度的残渣。
+      const longest = Math.max(...overlapping.map((span) => span.u1 - span.u0));
+      assert.ok(
+        longest >= probe.width * 0.5,
+        `窗 ${side} 下方的原木段太短：${longest.toFixed(4)}`,
+      );
+    }
+    // 原木层高不变：窗台仍落在层线上。
+    assert.ok(Math.abs(courseSpacing * 2 - 0.5) < 1e-9);
+    cabin.dispose();
+  });
+
+  it('阶段 3：窗洞的竖直下沿落在窗台上，不向下侵入窗台以下的原木层', () => {
+    const cabin = createCabinStructure({ initialStage: 3 });
+    const house = stageGroup(cabin.group, STAGE_NAMES.cabin);
+    const cfg = CAMP_STRUCTURE.cabin;
+    const courseSpacing = cfg.wallHeight / cfg.courseCount;
+
+    for (const side of ['left', 'right'] as const) {
+      const probe = windowProbe(house, side);
+
+      // 窗台必须正好压在原木层线上，洞口才能与原木层对齐。
+      const onCourseLine = Math.abs(probe.sill / courseSpacing - Math.round(probe.sill / courseSpacing));
+      assert.ok(onCourseLine < 1e-9, `窗 ${side} 的窗台没有落在原木层线上：sill=${probe.sill}`);
+
+      // 第一个被切空的层 = 洞口所在层；洞口的竖直下沿落在这一层的下沿上。
+      const cutCourse = firstCutCourse(house, cfg.courseCount, probe.u0, probe.u1);
+      assert.ok(
+        cutCourse >= 0,
+        `窗 ${side} 前方没有任何一层被切开，窗洞不见了`,
+      );
+      const openingBottom = cutCourse * courseSpacing;
+      assert.ok(
+        openingBottom >= probe.sill - 1e-9,
+        `窗 ${side} 的洞口下沿 ${openingBottom} 低于窗台 ${probe.sill}，向下侵入了窗台以下的原木层`,
+      );
+      assert.equal(cutCourse, 2, `窗 ${side} 的洞口应当从窗台所在层（course 2）开始`);
+
+      // 窗台以下的两层原木（course 0、course 1）在窗洞水平投影内都还在。
+      for (const course of [0, 1]) {
+        assert.ok(
+          hasLogIn(house, course, probe.u0, probe.u1),
+          `窗 ${side} 下方的 course ${course} 层被切空了`,
+        );
+      }
+    }
+    cabin.dispose();
+  });
+
+  it('阶段 3：窗套下沿压住窗台切口边，不留破口', () => {
+    const cabin = createCabinStructure({ initialStage: 3 });
+    const house = stageGroup(cabin.group, STAGE_NAMES.cabin);
+
+    for (const side of ['left', 'right'] as const) {
+      const probe = windowProbe(house, side);
+      const flange = house.getObjectByName(`cabin-cabin-window-sill-${side}-bottom`);
+      assert.ok(flange instanceof Mesh, `缺少窗 ${side} 的下窗套`);
+      const band = (flange.geometry as BoxGeometry).parameters.height;
+      const bottom = flange.position.y - band * 0.5;
+      const top = flange.position.y + band * 0.5;
+      // 下窗套必须覆盖窗台这条切口边，并且往下压过一点，压住原木层线。
+      assert.ok(
+        bottom <= probe.sill && top >= probe.sill,
+        `窗 ${side} 的下窗套 [${bottom.toFixed(4)}, ${top.toFixed(4)}] 没盖住窗台 ${probe.sill}`,
+      );
+      assert.ok(
+        bottom < probe.sill,
+        `窗 ${side} 的下窗套下沿 ${bottom} 没压过窗台 ${probe.sill}，切口边会露缝`,
+      );
+    }
+    cabin.dispose();
+  });
+
+  it('阶段 3：门洞仍然存在（门所在位置的各层原木都被切开）', () => {
+    const cabin = createCabinStructure({ initialStage: 3 });
+    const house = stageGroup(cabin.group, STAGE_NAMES.cabin);
+    const cfg = CAMP_STRUCTURE.cabin;
+
+    const door = house.getObjectByName('cabin-cabin-door');
+    assert.ok(door instanceof Mesh, '门板不见了');
+    const doorWidth = (door.geometry as BoxGeometry).parameters.depth;
+    // 取门洞中段，避开两侧的原木接缝余量。
+    const u0 = -doorWidth * 0.5 + 0.05;
+    const u1 = doorWidth * 0.5 - 0.05;
+
+    // 门洞从墙脚起：每一层在门的位置都被切开。
+    for (let course = 0; course < cfg.courseCount; course += 1) {
+      assert.equal(
+        hasLogIn(house, course, u0, u1),
+        false,
+        `course ${course} 在门洞位置不该有原木`,
+      );
+    }
+    // 门的竖直下沿在墙脚：第一个被切空的层就是 course 0。
+    assert.equal(firstCutCourse(house, cfg.courseCount, u0, u1), 0);
     cabin.dispose();
   });
 });

@@ -416,6 +416,16 @@ function assembleMaps(
 /* -------------------------------------------------------------------------- */
 
 /**
+ * 树皮基色（sRGB 0..1 空间的线性写法，最终乘以 tone 起伏）。
+ *
+ * 目标观感：偏暖的深棕橡木/松木 —— 红棕倾向、亮度压在中低调，
+ * 不再出现"浅白底 + 黑点"的白桦斑驳感。
+ */
+const BARK_BASE_R = 0.34;
+const BARK_BASE_G = 0.225;
+const BARK_BASE_B = 0.138;
+
+/**
  * 树皮：纵向拉长的纤维沟槽 + 深色裂缝，灰褐色调。
  *
  * 高度场用「U 方向高频、V 方向低频」的各向异性 fbm —— 在 V（纵向）方向强相关、
@@ -455,15 +465,20 @@ function buildBarkMaps(params: SetBuildParams): ProceduralMaps {
       height[index] = h;
 
       const tint = fbmPeriodic(u * 3, v * 3, seed + 55, 2, 3, 3);
-      const shade = 0.66 + 0.66 * h;
-      const darken = 1 - crack * 0.62;
-      const tone = (0.86 + 0.28 * tint) * shade * darken;
-      writeRgba(albedo, index, 0.43 * tone, 0.35 * tone, 0.27 * tone);
+      // 明暗动态范围收窄：旧的 0.66~1.32 跨度过大 —— 亮部被抬到近白、读成
+      // "白桦皮"，暗部又直接掉成黑点，整根木头看着像麻子脸。现在把亮部压下来、
+      // 暗部抬起来，让纹理读成"木"而不是"斑点"。
+      const shade = 0.82 + 0.3 * h;
+      const darken = 1 - crack * 0.5;
+      const tone = (0.9 + 0.2 * tint) * shade * darken;
+      // 基色改成偏暖的深棕橡木/松木（红棕倾向），而不是偏白的灰褐。
+      writeRgba(albedo, index, BARK_BASE_R * tone, BARK_BASE_G * tone, BARK_BASE_B * tone);
     }
   }
   return assembleMaps(params, height, albedo, (u, v, h) => {
     const grain = fbmPeriodic(u * 32, v * 32, params.seed + 77, 2, 32, 32);
-    return 0.86 + 0.14 * grain - 0.08 * h;
+    // 高频颗粒权重调低：u*32 的噪点会在近处读成高频麻点。
+    return 0.88 + 0.1 * grain - 0.06 * h;
   });
 }
 

@@ -75,6 +75,30 @@ interface StumpVertex {
   nz: number;
 }
 
+/**
+ * 树皮瘤在桩顶附近的振幅收敛起点（相对桩顶高度的比例）。
+ *
+ * 树皮瘤会把侧壁顶环的轮廓向外撑大，而顶面年轮圆盘的最外环是**另一个来源**：
+ * 两者一旦对不上，桩顶就会裂开一道环形大缝，高俯角下从缝里直接看穿草地。
+ * 所以所有树皮瘤的贡献必须在桩顶前平滑收敛到 0，让顶环轮廓只由桩身剖面决定。
+ */
+const BURL_TOP_FADE_START = 0.72;
+
+/** 桩顶附近树皮瘤振幅的平滑衰减：y 越接近桩顶，贡献越小，到桩顶时严格为 0。 */
+function burlTopFade(y: number): number {
+  const start = STUMP.height * BURL_TOP_FADE_START;
+  if (y <= start) return 1;
+  if (y >= STUMP.height) return 0;
+  const t = (STUMP.height - y) / (STUMP.height - start);
+  return t * t * (3 - 2 * t);
+}
+
+/** 把 0..1 的比例映射成 smoothstep（两端一阶导为 0，过渡不打折）。 */
+function smoothstep01(value: number): number {
+  const t = Math.min(1, Math.max(0, value));
+  return t * t * (3 - 2 * t);
+}
+
 /** 木桩侧壁基准半径（含顶部倒角与根部外扩）。 */
 function profileRadius(y: number): number {
   const bottom = -STUMP.sinkDepth;
@@ -102,7 +126,11 @@ export function createStumpMeshData(): MeshData {
   const sideBurls: Burl[] = [];
   for (let i = 0; i < STUMP.burlCount; i++) {
     const angle = random() * Math.PI * 2;
-    const y = STUMP.burlBand.min + random() * (STUMP.burlBand.max - STUMP.burlBand.min);
+    // burlBand 是**归一化**区间（0.08~0.62），必须乘 STUMP.height 换算成米。
+    // 直接当米用会让树皮瘤长到 y=0.62m —— 高出 0.5m 的桩顶，
+    // 既撑歪侧壁顶环，也让桩顶轮廓与顶面年轮圆盘对不上。
+    const band = STUMP.burlBand.min + random() * (STUMP.burlBand.max - STUMP.burlBand.min);
+    const y = band * STUMP.height;
     sideBurls.push({
       angle,
       y,
@@ -153,6 +181,8 @@ export function createStumpMeshData(): MeshData {
       const angle = (i / segments) * Math.PI * 2;
       const base = profileRadius(y);
       let radius = base * (1 + STUMP.barkRelief * barkNoise(angle, y));
+      // 接近桩顶时平滑衰减树皮瘤的贡献，让顶环轮廓回到纯桩身剖面。
+      const fade = burlTopFade(y);
       for (const burl of sideBurls) {
         let delta = angle - burl.angle;
         while (delta > Math.PI) delta -= Math.PI * 2;
@@ -161,7 +191,7 @@ export function createStumpMeshData(): MeshData {
         const dy = y - burl.y;
         const sigma = burl.radius * 0.72;
         const falloff = Math.exp(-(arc * arc + dy * dy) / (2 * sigma * sigma));
-        radius += burl.amplitude * falloff;
+        radius += burl.amplitude * falloff * fade;
       }
       const x = Math.cos(angle) * Math.max(0.05, radius);
       const z = Math.sin(angle) * Math.max(0.05, radius);
@@ -186,24 +216,37 @@ export function createStumpMeshData(): MeshData {
   const topRings = 14;
   const topCenter = pushVertex(0, STUMP.height, 0, 0.5, 0.5);
   const topIndex: number[][] = [];
+  // 顶面最外圈必须与侧壁最顶环**共用同一条轮廓**，否则桩顶会裂开一道环形大缝
+  // （高俯角下从缝里直接看穿草地）。做法：取侧壁最顶环每个角度的顶点，
+  // 顶面按同一角度做径向插值，最外圈 t=1 时逐位落回源顶点坐标。
+  const rimVertices = sideIndex[rings]!.map((index) => vertices[index]!);
+  // 边缘起伏在靠近外圈时平滑收敛到 0：最外圈必须严格落在 STUMP.height，
+  // 才能与侧壁最顶环共面闭合。
+  const topEdgeBand = 0.35;
   for (let j = 1; j <= topRings; j++) {
     const t = j / topRings;
     const row: number[] = [];
     for (let i = 0; i < segments; i++) {
       const angle = (i / segments) * Math.PI * 2;
-      const radius = topRadiusBase * t;
-      const x = Math.cos(angle) * radius;
-      const z = Math.sin(angle) * radius;
+      const rim = rimVertices[i]!;
+      // 径向插值：t=1 时 x/z 与侧壁顶环顶点逐位相同。
+      const x = rim.x * t;
+      const z = rim.z * t;
+      const radius = Math.hypot(x, z);
       // 中心区域（要放圆木与两片预劈半片）保持平整，边缘才允许起伏，
       // 否则木桩顶面会顶穿待劈原木，出现穿模。
       const flatten = Math.min(1, radius / (topRadiusBase * 0.55));
-      let y = STUMP.height + STUMP.barkRelief * 0.6 * topNoise(angle, radius) * flatten;
-      for (const burl of topBurls) {
-        const dx = x - burl.x;
-        const dz = z - burl.z;
-        const distance = Math.hypot(dx, dz);
-        const falloff = Math.exp(-(distance * distance) / (2 * burl.radius * burl.radius * 0.55));
-        y += burl.amplitude * falloff * flatten;
+      const edgeFade = smoothstep01((1 - t) / topEdgeBand);
+      let y = STUMP.height;
+      if (edgeFade > 0) {
+        y += STUMP.barkRelief * 0.6 * topNoise(angle, radius) * flatten * edgeFade;
+        for (const burl of topBurls) {
+          const dx = x - burl.x;
+          const dz = z - burl.z;
+          const distance = Math.hypot(dx, dz);
+          const falloff = Math.exp(-(distance * distance) / (2 * burl.radius * burl.radius * 0.55));
+          y += burl.amplitude * falloff * flatten * edgeFade;
+        }
       }
       // 顶面 UV 与圆木端面同一套映射（把整张年轮贴图铺满圆盘），
       // 否则木桩顶面只会取到贴图中心的一小块，年轮被拉成宽波浪带。

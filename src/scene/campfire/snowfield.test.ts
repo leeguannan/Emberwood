@@ -1,11 +1,43 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { Mesh, MeshStandardMaterial, Points } from 'three';
+import { ConeGeometry, Group, Mesh, MeshStandardMaterial, Points } from 'three';
 
 import { CAMPFIRE } from '../config.ts';
 import { createCampfireSnowfield } from './snowfield.ts';
 import { createCampfireTextures } from './textures.ts';
+
+/** 针叶林树冠与雪帽的命名前缀。 */
+const CONE_PREFIX = 'campfire-spruce-cone-';
+const CAP_PREFIX = 'campfire-spruce-cap-';
+
+/** 浮点比较容差：帽尖与树冠顶点是同一个数学量，浮点累加会有 1ulp 级误差。 */
+const EPSILON = 1e-9;
+
+/** 从雪原根节点里收集针叶林的树冠与雪帽，按 `index-tier` 配对。 */
+function collectSpruceTiers(group: Group): {
+  cones: Map<string, Mesh>;
+  caps: Map<string, Mesh>;
+} {
+  const cones = new Map<string, Mesh>();
+  const caps = new Map<string, Mesh>();
+  group.traverse((node) => {
+    const mesh = node as Mesh;
+    if (!mesh.isMesh) return;
+    if (mesh.name.startsWith(CAP_PREFIX)) {
+      caps.set(mesh.name.slice(CAP_PREFIX.length), mesh);
+    } else if (mesh.name.startsWith(CONE_PREFIX)) {
+      cones.set(mesh.name.slice(CONE_PREFIX.length), mesh);
+    }
+  });
+  return { cones, caps };
+}
+
+/** 读取锥体几何体的构造高度（ConeGeometry 原点在几何中心，尖端在 +height/2）。 */
+function coneHeight(mesh: Mesh): number {
+  const geometry = mesh.geometry as ConeGeometry;
+  return geometry.parameters.height;
+}
 
 describe('createCampfireSnowfield：雪原、丘陵与飘雪', () => {
   it('7 个雪堆丘陵、320 粒飘雪', () => {
@@ -114,6 +146,96 @@ describe('createCampfireSnowfield：雪原、丘陵与飘雪', () => {
     assert.ok(maxAlpha > 0.4, '雪垫应有一段可见的不透明度');
     assert.ok(centerAlpha >= maxAlpha - 1e-6, '雪垫圆心应最实');
     assert.ok(minAlpha < 0.05, '雪垫外缘必须淡出到近全透明，否则仍有硬边');
+    snowfield.dispose();
+    textures.dispose();
+  });
+
+  it('雪帽必须压在树冠上：帽底严格低于树冠顶点，不能飘在半空', () => {
+    const textures = createCampfireTextures({ coalBedSize: 32, charSize: 32, glowSize: 32 });
+    const snowfield = createCampfireSnowfield({ textures });
+    const { cones, caps } = collectSpruceTiers(snowfield.group);
+    assert.ok(caps.size > 0, '针叶林应有积雪顶层');
+    assert.equal(caps.size, cones.size, '每层树冠都应配一块雪顶');
+
+    for (const [key, cap] of caps) {
+      const cone = cones.get(key);
+      assert.ok(cone, `第 ${key} 层缺少对应的树冠`);
+      const tree = cap.parent;
+      assert.ok(tree, '雪帽应挂在树 Group 下');
+      // 树组局部坐标系：tree.scale 同时缩放 cone 与 cap 的局部坐标，
+      // 所以两边乘上同一个缩放系数 s 再比较。
+      const s = tree.scale.y;
+      const coneH = coneHeight(cone);
+      const capH = coneHeight(cap);
+      const apex = (cone.position.y + coneH / 2) * s;
+      const capBottom = (cap.position.y - capH / 2) * s;
+      assert.ok(
+        capBottom < apex,
+        `第 ${key} 层雪帽底面 ${capBottom.toFixed(4)} 必须严格低于树冠顶点 ${apex.toFixed(4)}，否则雪帽会悬空`,
+      );
+    }
+    snowfield.dispose();
+    textures.dispose();
+  });
+
+  it('雪帽尖与树冠顶点相接或略高，雪帽不会缩在树冠中段', () => {
+    const textures = createCampfireTextures({ coalBedSize: 32, charSize: 32, glowSize: 32 });
+    const snowfield = createCampfireSnowfield({ textures });
+    const { cones, caps } = collectSpruceTiers(snowfield.group);
+    assert.ok(caps.size > 0, '针叶林应有积雪顶层');
+
+    for (const [key, cap] of caps) {
+      const cone = cones.get(key);
+      assert.ok(cone, `第 ${key} 层缺少对应的树冠`);
+      const tree = cap.parent;
+      assert.ok(tree, '雪帽应挂在树 Group 下');
+      const s = tree.scale.y;
+      const coneH = coneHeight(cone);
+      const capH = coneHeight(cap);
+      const apex = (cone.position.y + coneH / 2) * s;
+      const capTip = (cap.position.y + capH / 2) * s;
+      assert.ok(
+        capTip >= apex - EPSILON,
+        `第 ${key} 层雪帽尖 ${capTip.toFixed(4)} 不应低于树冠顶点 ${apex.toFixed(4)}，否则雪帽缩在树冠中段`,
+      );
+    }
+    snowfield.dispose();
+    textures.dispose();
+  });
+
+  it('同一棵树的任何一层都没有悬空的雪帽', () => {
+    const textures = createCampfireTextures({ coalBedSize: 32, charSize: 32, glowSize: 32 });
+    const snowfield = createCampfireSnowfield({ textures });
+    const { cones, caps } = collectSpruceTiers(snowfield.group);
+    assert.ok(caps.size > 0, '针叶林应有积雪顶层');
+
+    // 按树分组，逐层检查帽底与树冠顶点的关系。
+    const layersByTree = new Map<string, { key: string; capBottom: number; apex: number }[]>();
+    for (const [key, cap] of caps) {
+      const cone = cones.get(key);
+      assert.ok(cone, `第 ${key} 层缺少对应的树冠`);
+      const tree = cap.parent;
+      assert.ok(tree, '雪帽应挂在树 Group 下');
+      const s = tree.scale.y;
+      const layers = layersByTree.get(tree.name) ?? [];
+      layers.push({
+        key,
+        capBottom: (cap.position.y - coneHeight(cap) / 2) * s,
+        apex: (cone.position.y + coneHeight(cone) / 2) * s,
+      });
+      layersByTree.set(tree.name, layers);
+    }
+
+    assert.ok(layersByTree.size > 0, '应有针叶林');
+    for (const [treeName, layers] of layersByTree) {
+      assert.ok(layers.length > 0, `${treeName} 至少应有一层树冠`);
+      for (const layer of layers) {
+        assert.ok(
+          layer.capBottom < layer.apex,
+          `${treeName} 第 ${layer.key} 层雪帽悬空：帽底 ${layer.capBottom.toFixed(4)} 高于树冠顶点 ${layer.apex.toFixed(4)}`,
+        );
+      }
+    }
     snowfield.dispose();
     textures.dispose();
   });

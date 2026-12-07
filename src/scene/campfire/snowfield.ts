@@ -194,12 +194,26 @@ export function createCampfireSnowfield(options: {
       if (!geometry || !capGeometry) continue;
       const coneY = 0.62 + tier * 0.72 * (1 - tier * 0.1);
       const cone = new Mesh(geometry, treeMaterial);
+      cone.name = `campfire-spruce-cone-${index}-${tier}`;
       cone.position.y = coneY;
       tree.add(cone);
-      // 雪顶只盖住树冠的上半段：整体抬到锥体顶部再往下压一点。
+      // 雪顶只盖住树冠的上半段：帽尖与树冠顶点精确重合，帽体紧裹树冠上段。
+      //
+      // 偏移量必须按**当前层**的锥体高度算，绝不能借用整棵树的随机 scale：
+      // tree.scale.setScalar(scale) 已经同时缩放了 cone 与 cap 的局部坐标，
+      // 两者的相对位置只由各自的局部 y 决定。若把整棵树的 scale 当成锥体高度，
+      // 树越大帽子抬得越高，帽底会整体高出树冠顶点，变成飘在半空的三角帽
+      // （scale 大到 1.75 且 tier 高时，偏移量甚至超过整层锥体的高度）。
+      const tierScale = 1 - tier * 0.27;
+      const coneHeight = heightScale * tierScale;
       const cap = new Mesh(capGeometry, snowCapMaterial);
       cap.name = `campfire-spruce-cap-${index}-${tier}`;
-      cap.position.y = coneY + heightScale * scale * 0.29;
+      // 帽高 H_cap = 0.42 * coneHeight：
+      //   帽尖 = coneY + 0.29 * coneHeight + 0.21 * coneHeight = coneY + 0.5 * coneHeight
+      //         = 树冠顶点（coneY + coneHeight / 2），帽尖与树尖精确相接；
+      //   帽底 = coneY + 0.29 * coneHeight - 0.21 * coneHeight = coneY + 0.08 * coneHeight
+      //         严格低于树冠顶点，帽子不会浮空。
+      cap.position.y = coneY + coneHeight * 0.29;
       tree.add(cap);
     }
     group.add(tree);

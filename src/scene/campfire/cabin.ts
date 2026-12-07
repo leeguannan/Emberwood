@@ -677,16 +677,26 @@ function buildCabin(disposables: Disposable[], barkMaps?: PbrTextureSet): Group 
       y0: 0,
       y1: cfg.doorHeight + doorGap,
     },
+    // 窗洞的竖直下沿取 **windowSill 本值**，不再向下让出 CUT_MARGIN。
+    //
+    // 洞口是「整层切掉」的：只要洞口与某层原木的竖直区间有一点点交集，
+    // 这一层在洞口水平投影内的原木就整段消失。下沿若再往下让出 CUT_MARGIN，
+    // 洞口就会探进窗台以下那一层原木（course 1）——窗正下方直接出现一个
+    // 黑洞（那层原木没了，透出屋里的黑）。
+    //
+    // windowSill 正好落在原木层线上（courseSpacing 的整数倍），
+    // 于是洞口下沿 = 层线，course 1 与洞口零交集 → 窗台以下那层原木完整保留；
+    // course 2（窗台所在层）照常被切开，洞口只存在于窗台之上。
     {
       u0: windowCenter - cfg.windowWidth * 0.5 - windowGap,
       u1: windowCenter + cfg.windowWidth * 0.5 + windowGap,
-      y0: windowSill - windowGap,
+      y0: windowSill,
       y1: windowSill + cfg.windowHeight + windowGap,
     },
     {
       u0: -windowCenter - cfg.windowWidth * 0.5 - windowGap,
       u1: -windowCenter + cfg.windowWidth * 0.5 + windowGap,
-      y0: windowSill - windowGap,
+      y0: windowSill,
       y1: windowSill + cfg.windowHeight + windowGap,
     },
   ];
